@@ -18,7 +18,7 @@ jobs:
       ENC_PASS: ${{ secrets.PROFILE_ENC_PASSWORD }}
       FLOW_MCP_CHROME: /usr/bin/google-chrome
       FLOW_MCP_CDP_PORT: "9333"
-      ONNXRUNTIME_NODE_INSTALL_CUDA: "skip"   # CPU-only runner: don't fetch CUDA binaries
+      ONNXRUNTIME_NODE_INSTALL_CUDA: "skip"   # CPU-only runner: never fetch CUDA binaries (404)
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -49,10 +49,20 @@ jobs:
       - name: Clone and build flow-mcp
         run: |
           set -euo pipefail
-          git clone --depth 1 https://github.com/GTAI-1/flow-mcp.git "$RUNNER_TEMP/flow-mcp"
+          for attempt in 1 2 3; do
+            if git clone --depth 1 https://github.com/GTAI-1/flow-mcp.git "$RUNNER_TEMP/flow-mcp"; then break; fi
+            rm -rf "$RUNNER_TEMP/flow-mcp"
+            if [ "$attempt" = 3 ]; then echo "::error::git clone failed after 3 attempts."; exit 1; fi
+            sleep 5
+          done
           cd "$RUNNER_TEMP/flow-mcp"
           git rev-parse HEAD
-          npm ci --no-audit --no-fund --onnxruntime-node-install-cuda=skip
+          for attempt in 1 2 3; do
+            if npm ci --no-audit --no-fund --onnxruntime-node-install-cuda=skip; then break; fi
+            if [ "$attempt" = 3 ]; then echo "::error::npm ci failed after 3 attempts."; exit 1; fi
+            echo "npm ci attempt $attempt failed; retrying..."
+            sleep 10
+          done
           npm run build
           test -f dist/login.js
           {
@@ -76,31 +86,78 @@ jobs:
           nohup websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5900 > /tmp/websockify.log 2>&1 &
           for _ in $(seq 1 30); do (exec 3<>/dev/tcp/127.0.0.1/6080) 2>/dev/null && break; sleep 0.5; done
           (exec 3<>/dev/tcp/127.0.0.1/6080) 2>/dev/null || { echo "::error::websockify failed"; cat /tmp/websockify.log; exit 1; }
+          curl -fsS --max-time 5 http://127.0.0.1:6080/vnc.html -o /dev/null \
+            || { echo "::error::noVNC page not served"; cat /tmp/websockify.log; exit 1; }
           echo "DISPLAY=:99" >> "$GITHUB_ENV"
 
       - name: Install cloudflared
         uses: AnimMouse/setup-cloudflared@v2
 
-      - name: Open tunnel + publish remote-desktop link
+      - name: Open tunnel (Cloudflare -> localhost.run -> pinggy) + publish link
         run: |
           set -euo pipefail
-          nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6080 > /tmp/cloudflared.log 2>&1 &
           URL=""
-          for _ in $(seq 1 60); do
-            URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n1 || true)
-            [ -n "$URL" ] && break
-            sleep 2
+          PROVIDER=""
+
+          wait_url() { # $1=logfile $2=regex $3=tries(x2s)
+            local log="$1" re="$2" n="$3" u=""
+            for _ in $(seq 1 "$n"); do
+              u=$(grep -oE "$re" "$log" 2>/dev/null | head -n1 || true)
+              [ -n "$u" ] && { echo "$u"; return 0; }
+              sleep 2
+            done
+            return 1
+          }
+
+          # 1) Cloudflare quick tunnel (429 rate-limits are common from runner IPs -> retry, then fall back)
+          for attempt in 1 2; do
+            : > /tmp/cloudflared.log
+            nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6080 > /tmp/cloudflared.log 2>&1 &
+            if URL=$(wait_url /tmp/cloudflared.log 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' 10); then
+              PROVIDER="cloudflare"; break
+            fi
+            pkill -TERM -f 'cloudflared tunnel' || true
+            echo "Cloudflare attempt $attempt failed (usually HTTP 429 from runner IPs)."
+            sleep 8
           done
-          if [ -z "$URL" ]; then echo "::error::Tunnel did not come up"; cat /tmp/cloudflared.log; exit 1; fi
+
+          # 2) localhost.run - SSH reverse tunnel, no account needed
+          if [ -z "$URL" ]; then
+            nohup ssh -n -N -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -o ConnectTimeout=15 \
+              -R 80:localhost:6080 nokey@localhost.run > /tmp/localhost-run.log 2>&1 &
+            if URL=$(wait_url /tmp/localhost-run.log 'https://[a-zA-Z0-9.-]+\.(lhr\.life|localhost\.run)' 20); then
+              PROVIDER="localhost.run"
+            fi
+          fi
+
+          # 3) pinggy.io - SSH over 443, no account, ~60 min session
+          if [ -z "$URL" ]; then
+            nohup ssh -n -N -T -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -o ConnectTimeout=15 \
+              -R0:localhost:6080 a.pinggy.io > /tmp/pinggy.log 2>&1 &
+            if URL=$(wait_url /tmp/pinggy.log 'https://[a-zA-Z0-9.-]+\.pinggy\.link' 20); then
+              PROVIDER="pinggy"
+            fi
+          fi
+
+          if [ -z "$URL" ]; then
+            echo "::error::All tunnel providers failed. Last log lines:"
+            tail -n 15 /tmp/cloudflared.log /tmp/localhost-run.log /tmp/pinggy.log 2>/dev/null || true
+            exit 1
+          fi
+
           VNC_URL="$URL/vnc.html?autoconnect=true&resize=scale&reconnect=true&reconnect_delay=2000"
           {
-            echo "## flow-mcp remote login"
+            echo "## flow-mcp remote login (tunnel: $PROVIDER)"
             echo ""
             echo "1. Open: $VNC_URL"
             echo "2. VNC password = your \`PROFILE_ENC_PASSWORD\` secret (only its first 8 characters)."
             echo "3. Chrome is already open on flow.google.com. Sign in to Google by hand."
             echo "4. After sign-in, open (or create) a Flow project if you like - sign-in is detected automatically."
             echo "5. Do NOT cancel this run - it closes Chrome cleanly, encrypts and commits the session next."
+            if [ "$PROVIDER" = "pinggy" ]; then echo ""; echo "Note: the free pinggy tunnel lasts ~60 minutes; finish sign-in before then."; fi
+            if [ "$PROVIDER" != "cloudflare" ]; then echo ""; echo "If the page shows a warning/continue screen, click through it to reach noVNC."; fi
           } >> "$GITHUB_STEP_SUMMARY"
           echo "::notice::Open $VNC_URL (password = first 8 chars of PROFILE_ENC_PASSWORD)"
 
@@ -158,6 +215,8 @@ jobs:
         if: always()
         run: |
           pkill -TERM -f 'cloudflared tunnel' || true
+          pkill -TERM -f 'nokey@localhost.run' || true
+          pkill -TERM -f 'a.pinggy.io' || true
           pkill -TERM x11vnc || true
           pkill -TERM -f websockify || true
           sleep 2
