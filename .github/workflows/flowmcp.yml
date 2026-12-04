@@ -88,6 +88,8 @@ jobs:
           set -euo pipefail
           mkdir -p "$HOME/.cloudflared"
           echo "$CLOUDFLARE_TUNNEL_CREDENTIAL" | base64 -d > "$HOME/.cloudflared/$CLOUDFLARE_TUNNEL_ID.json"
+          head -c1 "$HOME/.cloudflared/$CLOUDFLARE_TUNNEL_ID.json" | grep -q '{' \
+            || { echo "::error::credential JSON نیست (احتمالاً cert.pem را encode کرده‌ای)."; exit 1; }
           cat > "$HOME/.cloudflared/config.yml" <<EOF
           tunnel: $CLOUDFLARE_TUNNEL_ID
           credentials-file: $HOME/.cloudflared/$CLOUDFLARE_TUNNEL_ID.json
@@ -97,8 +99,14 @@ jobs:
             - service: http_status:404
           EOF
           nohup cloudflared tunnel --config "$HOME/.cloudflared/config.yml" run > /tmp/cloudflared.log 2>&1 &
-          for _ in $(seq 1 30); do grep -q "Registered tunnel connection" /tmp/cloudflared.log && break; sleep 2; done
-          echo "Tunnel up for https://$PUBLIC_HOSTNAME"
+          ok=0
+          for _ in $(seq 1 30); do
+            grep -q "Registered tunnel connection" /tmp/cloudflared.log && { ok=1; break; }
+            sleep 2
+          done
+          echo "----- cloudflared log -----"; cat /tmp/cloudflared.log
+          if [ "$ok" != 1 ]; then echo "::error::Tunnel ثبت نشد. لاگ بالا را ببین."; exit 1; fi
+          echo "Tunnel registered for https://$PUBLIC_HOSTNAME"
 
       - name: Summary
         run: |
