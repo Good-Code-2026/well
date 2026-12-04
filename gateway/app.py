@@ -14,10 +14,10 @@ Performance notes:
 - Path traversal check uses Path.relative_to (safe).
 - No ORJSON dependency: FastAPI's Pydantic serializer is faster and
   produces no deprecation warnings on modern versions.
+- MCP SDK 2.x compatible: read_timeout_seconds is a float, not timedelta.
 """
 import os, json, time, uuid, secrets, asyncio, mimetypes
 from pathlib import Path
-from datetime import timedelta
 from contextlib import asynccontextmanager, AsyncExitStack
 from string import Template
 from urllib.parse import quote
@@ -72,6 +72,7 @@ DASH_PASS = os.environ.get("DASHBOARD_PASSWORD") or os.environ.get("PROFILE_ENC_
 STATUS_CACHE_TTL = float(os.environ.get("STATUS_CACHE_TTL", "5"))
 GENERATE_TIMEOUT = float(os.environ.get("GENERATE_TIMEOUT", "900"))
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", str(50 * 1024 * 1024)))
+MCP_TOOL_TIMEOUT = float(os.environ.get("MCP_TOOL_TIMEOUT", "180"))
 
 STATE_FILE = FLOW_MCP_HOME / "gateway-state.json"
 OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
@@ -166,7 +167,7 @@ async def call(name, args):
         raise HTTPException(503, "engine not ready")
     async with LOCK:
         res = await SESSION.call_tool(
-            name, args, read_timeout_seconds=timedelta(seconds=180)
+            name, args, read_timeout_seconds=MCP_TOOL_TIMEOUT  # float, not timedelta
         )
     if getattr(res, "isError", False):
         raise HTTPException(502, _text(res) or "engine error")
@@ -236,6 +237,7 @@ async def healthz():
         "engine": "ready" if SESSION is not None else "not_ready",
         "auth_user": DASH_USER,
         "auth_pass_set": bool(DASH_PASS),
+        "mcp_tool_timeout_seconds": MCP_TOOL_TIMEOUT,
     }
 
 @app.get("/{prefix}/llms.txt")
