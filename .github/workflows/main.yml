@@ -29,9 +29,14 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: youtube-download
+  cancel-in-progress: false
+
 jobs:
   download-and-push:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -40,31 +45,100 @@ jobs:
         run: |
           find . -maxdepth 1 ! -name '.' ! -name '.git' ! -name '.github' -exec rm -rf {} +
 
-      - name: Start local Cobalt API container
+      - name: Prepare cookies for Cobalt
         env:
           RAW_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
         run: |
-          mkdir -p /tmp/cobalt
-          printf '%s\n' "$RAW_COOKIES" > /tmp/cobalt/cookies.txt
-          sed -i 's/\r$//' /tmp/cobalt/cookies.txt
+          set -euo pipefail
 
-          cat << 'EOF' > /tmp/cobalt/cookies.json
-          {
-            "youtube": [
-              "$(awk '!/^#/ && NF>=7 {printf "%s=%s; ", $6, $7}' /tmp/cobalt/cookies.txt)"
-            ]
-          }
-          EOF
+          if [ -z "${RAW_COOKIES:-}" ]; then
+            echo "::error::Secret YOUTUBE_COOKIES is empty or not set."
+            exit 1
+          fi
+
+          mkdir -p /tmp/cobalt
+          printf '%s\n' "$RAW_COOKIES" | tr -d '\r' > /tmp/cobalt/cookies.txt
+
+          # Netscape format (tab separated): domain, flag, path, secure, expiry, name, value
+          # - Chrome exports HttpOnly cookies as "#HttpOnly_.domain" -> must be kept (e.g. __Secure-3PSID)
+          # - Only youtube.com / google.com cookies are kept
+          # - youtube.com cookies get priority over google.com on duplicate names
+          COOKIE_HEADER=$(
+            awk -F'\t' '
+              {
+                d=$1
+                sub(/^#HttpOnly_/, "", d)
+                if (d ~ /^#/ || NF < 7) next
+                if (d !~ /(^|\.)(youtube|google)\.com$/) next
+                prio = (d ~ /youtube\.com$/) ? 1 : 2
+                print prio "\t" $6 "\t" $7
+              }' /tmp/cobalt/cookies.txt \
+            | sort -s -t$'\t' -k1,1n \
+            | awk -F'\t' '!seen[$2]++ { printf "%s%s=%s", (n++ ? "; " : ""), $2, $3 }'
+          )
+
+          if [ -z "$COOKIE_HEADER" ]; then
+            echo "::error::Could not extract any youtube.com/google.com cookies from YOUTUBE_COOKIES (is it Netscape cookies.txt format?)."
+            exit 1
+          fi
+
+          echo "::add-mask::$COOKIE_HEADER"
+          echo "Extracted cookie header length: ${#COOKIE_HEADER} chars"
+
+          # jq guarantees valid JSON regardless of special characters
+          jq -n --arg c "$COOKIE_HEADER" '{"youtube": [$c]}' > /tmp/cobalt/cookies.json
+          chmod 644 /tmp/cobalt/cookies.json
+          rm -f /tmp/cobalt/cookies.txt
+
+      - name: Start YouTube session generator + Cobalt
+        run: |
+          set -euo pipefail
+
+          docker network create cobalt-net
+
+          # Official PO token / visitor data generator (listens on 8080)
+          docker run -d \
+            --name yt-session-generator \
+            --network cobalt-net \
+            -p 127.0.0.1:8080:8080 \
+            ghcr.io/imputnet/yt-session-generator:webserver
 
           docker run -d \
             --name cobalt \
-            -p 9000:9000 \
+            --network cobalt-net \
+            -p 127.0.0.1:9000:9000 \
             -e API_URL="http://localhost:9000/" \
             -e COOKIE_PATH="/cookies.json" \
+            -e YOUTUBE_SESSION_SERVER="http://yt-session-generator:8080/" \
             -v /tmp/cobalt/cookies.json:/cookies.json:ro \
             ghcr.io/imputnet/cobalt:latest
 
-          sleep 5
+          echo "Waiting for session generator (PO token)..."
+          ok=0
+          for i in $(seq 1 45); do
+            if curl -sf http://localhost:8080/token >/dev/null 2>&1; then
+              echo "Session generator is ready."
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::warning::Session generator did not respond in time; continuing anyway."
+            docker logs yt-session-generator || true
+          fi
+
+          echo "Waiting for Cobalt API..."
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:9000/ >/dev/null 2>&1; then
+              echo "Cobalt is ready."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::Cobalt did not start."
+          docker logs cobalt || true
+          exit 1
 
       - name: Request stream from Cobalt & download
         env:
@@ -72,44 +146,103 @@ jobs:
           RES: ${{ inputs.resolution }}
           CUSTOM_NAME: ${{ inputs.filename }}
         run: |
+          set -euo pipefail
+
           if [ "$RES" = "audio-only" ]; then
             MODE="audio"
             QUALITY="1080"
+            CODEC="h264"
           else
             MODE="auto"
             QUALITY="$RES"
+            # h264 is capped at 1080p on YouTube; 1440p/2160p need vp9 (or av1)
+            if [ "$RES" -gt 1080 ]; then CODEC="vp9"; else CODEC="h264"; fi
           fi
 
-          RESPONSE=$(curl -s -X POST "http://localhost:9000/" \
+          PAYLOAD=$(jq -n \
+            --arg url "$VIDEO_URL" \
+            --arg q "$QUALITY" \
+            --arg mode "$MODE" \
+            --arg codec "$CODEC" \
+            '{url:$url, videoQuality:$q, downloadMode:$mode, filenameStyle:"basic", youtubeVideoCodec:$codec}')
+
+          RESPONSE=$(curl -sS -X POST "http://localhost:9000/" \
             -H "Accept: application/json" \
             -H "Content-Type: application/json" \
-            -d "{\"url\":\"$VIDEO_URL\",\"videoQuality\":\"$QUALITY\",\"downloadMode\":\"$MODE\",\"filenameStyle\":\"basic\"}")
-
+            -d "$PAYLOAD")
           echo "Cobalt response: $RESPONSE"
 
-          STATUS=$(echo "$RESPONSE" | jq -r '.status')
+          STATUS=$(echo "$RESPONSE" | jq -r '.status // "unknown"')
           DOWNLOAD_URL=$(echo "$RESPONSE" | jq -r '.url // empty')
           DEFAULT_FILENAME=$(echo "$RESPONSE" | jq -r '.filename // "video.mp4"')
 
-          if [ "$STATUS" != "tunnel" ] && [ "$STATUS" != "redirect" ]; then
-            echo "ERROR: Cobalt failed -> $RESPONSE"
+          if { [ "$STATUS" != "tunnel" ] && [ "$STATUS" != "redirect" ]; } || [ -z "$DOWNLOAD_URL" ]; then
+            echo "::error::Cobalt failed (status: $STATUS) -> $(echo "$RESPONSE" | jq -r '.error.code // .')"
+            docker logs cobalt || true
+            docker logs yt-session-generator || true
             exit 1
           fi
 
+          # Sanitize file names (no path separators / illegal characters)
+          sanitize() { printf '%s' "$1" | tr -d '\n' | sed 's#[/\\:*?"<>|]#_#g'; }
+
+          EXT="${DEFAULT_FILENAME##*.}"
           if [ -n "$CUSTOM_NAME" ]; then
-            EXT="${DEFAULT_FILENAME##*.}"
-            OUT_FILE="${CUSTOM_NAME}.${EXT}"
+            OUT_FILE="$(sanitize "$CUSTOM_NAME").${EXT}"
           else
-            OUT_FILE="$DEFAULT_FILENAME"
+            OUT_FILE="$(sanitize "$DEFAULT_FILENAME")"
           fi
 
-          curl -L --fail "$DOWNLOAD_URL" -o "$OUT_FILE"
+          curl -L --fail --retry 3 --retry-delay 3 --retry-all-errors "$DOWNLOAD_URL" -o "$OUT_FILE"
+
+          if [ ! -s "$OUT_FILE" ]; then
+            echo "::error::Downloaded file is empty."
+            docker logs cobalt || true
+            exit 1
+          fi
+
           ls -lh "$OUT_FILE"
+          echo "OUT_FILE=$OUT_FILE" >> "$GITHUB_ENV"
+
+      - name: Upload as artifact (backup, no size limit issues)
+        uses: actions/upload-artifact@v4
+        with:
+          name: video
+          path: ${{ env.OUT_FILE }}
+          retention-days: 7
+          if-no-files-found: error
 
       - name: Commit and push video to repository
         run: |
+          set -euo pipefail
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # GitHub rejects files > 100 MB -> automatically use Git LFS for big files
+          SIZE=$(stat -c%s "$OUT_FILE")
+          if [ "$SIZE" -gt 95000000 ]; then
+            echo "File is $((SIZE/1024/1024)) MB -> tracking with Git LFS"
+            git lfs install --local
+            git lfs track --filename "$OUT_FILE"
+          fi
+
           git add -A
-          git commit -m "Download video"
-          git push --force
+          if git diff --cached --quiet; then
+            echo "Nothing to commit."
+            exit 0
+          fi
+          git commit -m "Download video: $OUT_FILE"
+          git push
+
+      - name: Show logs on failure
+        if: failure()
+        run: |
+          docker logs cobalt || true
+          docker logs yt-session-generator || true
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f cobalt yt-session-generator 2>/dev/null || true
+          rm -rf /tmp/cobalt
