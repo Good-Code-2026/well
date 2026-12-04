@@ -1,0 +1,113 @@
+name: flow-mcp API (fixed cloudflared address + dashboard)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flow-mcp-api
+  cancel-in-progress: true
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      ENC_PASS: ${{ secrets.PROFILE_ENC_PASSWORD }}
+      CLOUDFLARE_TUNNEL_ID: ${{ secrets.CLOUDFLARE_TUNNEL_ID }}
+      CLOUDFLARE_TUNNEL_CREDENTIAL: ${{ secrets.CLOUDFLARE_TUNNEL_CREDENTIAL }}
+      PUBLIC_HOSTNAME: ${{ vars.PUBLIC_HOSTNAME }}
+      DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
+      FLOW_MCP_CHROME: /usr/bin/google-chrome
+      FLOW_MCP_CDP_PORT: "9333"
+      ONNXRUNTIME_NODE_INSTALL_CUDA: "skip"
+      GATEWAY_PORT: "8000"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate config
+        run: |
+          set -euo pipefail
+          for v in ENC_PASS CLOUDFLARE_TUNNEL_ID CLOUDFLARE_TUNNEL_CREDENTIAL PUBLIC_HOSTNAME; do
+            if [ -z "${!v}" ]; then echo "::error::Missing $v (secret/var)."; exit 1; fi
+          done
+          if [ ! -f auth/flow-mcp-profile.tar.gz.enc ]; then echo "::error::Run the login workflow first."; exit 1; fi
+
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+
+      - name: Install Chrome + Xvfb
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb x11-utils
+          curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+          sudo apt-get install -y /tmp/chrome.deb
+
+      - name: Clone + build flow-mcp
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/GTAI-1/flow-mcp.git "$RUNNER_TEMP/flow-mcp"
+          cd "$RUNNER_TEMP/flow-mcp"
+          npm ci --no-audit --no-fund --onnxruntime-node-install-cuda=skip
+          npm run build
+          {
+            echo "FLOW_MCP_DIR=$RUNNER_TEMP/flow-mcp"
+            echo "FLOW_MCP_HOME=$HOME/.flow-mcp"
+            echo "FLOW_MCP_OUTPUT=$GITHUB_WORKSPACE/flow-out"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore saved session
+        run: |
+          set -euo pipefail
+          mkdir -p "$FLOW_MCP_HOME"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -pass env:ENC_PASS \
+            -in auth/flow-mcp-profile.tar.gz.enc | tar -xz -C "$HOME"
+          find "$FLOW_MCP_HOME" -name "Singleton*" -exec rm -rf {} +
+
+      - name: Start Xvfb
+        run: |
+          set -euo pipefail
+          nohup Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp > /tmp/xvfb.log 2>&1 &
+          for _ in $(seq 1 30); do xdpyinfo -display :99 >/dev/null 2>&1 && break; sleep 0.5; done
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+
+      - name: Install Python deps
+        run: pip install -r gateway/requirements.txt
+
+      - name: Install cloudflared
+        uses: AnimMouse/setup-cloudflared@v2
+
+      - name: Start named tunnel (fixed hostname)
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cloudflared"
+          echo "$CLOUDFLARE_TUNNEL_CREDENTIAL" | base64 -d > "$HOME/.cloudflared/$CLOUDFLARE_TUNNEL_ID.json"
+          cat > "$HOME/.cloudflared/config.yml" <<EOF
+          tunnel: $CLOUDFLARE_TUNNEL_ID
+          credentials-file: $HOME/.cloudflared/$CLOUDFLARE_TUNNEL_ID.json
+          ingress:
+            - hostname: $PUBLIC_HOSTNAME
+              service: http://127.0.0.1:$GATEWAY_PORT
+            - service: http_status:404
+          EOF
+          nohup cloudflared tunnel --config "$HOME/.cloudflared/config.yml" run > /tmp/cloudflared.log 2>&1 &
+          for _ in $(seq 1 30); do grep -q "Registered tunnel connection" /tmp/cloudflared.log && break; sleep 2; done
+          echo "Tunnel up for https://$PUBLIC_HOSTNAME"
+
+      - name: Summary
+        run: |
+          {
+            echo "## flow-mcp API is live"
+            echo "- Dashboard: https://$PUBLIC_HOSTNAME/dashboard (user: admin, password: DASHBOARD_PASSWORD)"
+            echo "- API base + llms.txt: shown in the dashboard (secret path, resettable)."
+            echo "- Stays up until the job limit (~6 h) or you cancel; re-run to restart."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run gateway (keeps the job alive)
+        run: python gateway/app.py
