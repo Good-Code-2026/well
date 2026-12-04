@@ -2,3 +2,5 @@ fastapi
 uvicorn[standard]
 mcp
 python-multipart
+uvloop
+httptools
