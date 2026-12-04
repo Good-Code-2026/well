@@ -1,4 +1,4 @@
-name: Download YouTube Video to Repo
+name: Download YouTube Video (Cobalt)
 
 on:
   workflow_dispatch:
@@ -21,7 +21,7 @@ on:
           - '360'
           - 'audio-only'
       filename:
-        description: 'Custom filename without extension (leave blank for video title)'
+        description: 'Custom filename without extension (leave blank for default)'
         required: false
         default: ''
         type: string
@@ -40,68 +40,76 @@ jobs:
         run: |
           find . -maxdepth 1 ! -name '.' ! -name '.git' ! -name '.github' -exec rm -rf {} +
 
-      - name: Setup yt-dlp (includes FFmpeg, aria2 & EJS Node)
-        uses: AnimMouse/setup-yt-dlp@v3
-        with:
-          nightly: true
-
-      - name: Start bgutil PO Token Server & Install yt-dlp Plugin
+      - name: Start local Cobalt API container
+        env:
+          RAW_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
         run: |
-          pip install -U bgutil-ytdlp-pot-provider
-          docker run -d --name bgutil-provider -p 4416:4416 brainicism/bgutil-ytdlp-pot-provider:latest
-          sleep 3
+          mkdir -p /tmp/cobalt
+          printf '%s\n' "$RAW_COOKIES" > /tmp/cobalt/cookies.txt
+          sed -i 's/\r$//' /tmp/cobalt/cookies.txt
 
-      - name: Download video
+          cat << 'EOF' > /tmp/cobalt/cookies.json
+          {
+            "youtube": [
+              "$(awk '!/^#/ && NF>=7 {printf "%s=%s; ", $6, $7}' /tmp/cobalt/cookies.txt)"
+            ]
+          }
+          EOF
+
+          docker run -d \
+            --name cobalt \
+            -p 9000:9000 \
+            -e API_URL="http://localhost:9000/" \
+            -e COOKIE_PATH="/cookies.json" \
+            -v /tmp/cobalt/cookies.json:/cookies.json:ro \
+            ghcr.io/imputnet/cobalt:latest
+
+          sleep 5
+
+      - name: Request stream from Cobalt & download
         env:
           VIDEO_URL: ${{ inputs.url }}
           RES: ${{ inputs.resolution }}
           CUSTOM_NAME: ${{ inputs.filename }}
-          RAW_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
         run: |
-          COOKIE_FILE="/tmp/cookies.txt"
-          printf '%s\n' "$RAW_COOKIES" > "$COOKIE_FILE"
-          sed -i 's/\r$//' "$COOKIE_FILE"
+          if [ "$RES" = "audio-only" ]; then
+            MODE="audio"
+            QUALITY="1080"
+          else
+            MODE="auto"
+            QUALITY="$RES"
+          fi
 
-          echo "Cookie file line count: $(wc -l < "$COOKIE_FILE")"
-          echo "First line: $(head -n 1 "$COOKIE_FILE")"
-          echo "YouTube entries found: $(grep -c 'youtube\.com' "$COOKIE_FILE" || true)"
+          RESPONSE=$(curl -s -X POST "http://localhost:9000/" \
+            -H "Accept: application/json" \
+            -H "Content-Type: application/json" \
+            -d "{\"url\":\"$VIDEO_URL\",\"videoQuality\":\"$QUALITY\",\"downloadMode\":\"$MODE\",\"filenameStyle\":\"basic\"}")
 
-          if ! grep -q 'youtube\.com' "$COOKIE_FILE"; then
-            echo "ERROR: YOUTUBE_COOKIES secret is empty or does not contain valid youtube.com cookies!"
+          echo "Cobalt response: $RESPONSE"
+
+          STATUS=$(echo "$RESPONSE" | jq -r '.status')
+          DOWNLOAD_URL=$(echo "$RESPONSE" | jq -r '.url // empty')
+          DEFAULT_FILENAME=$(echo "$RESPONSE" | jq -r '.filename // "video.mp4"')
+
+          if [ "$STATUS" != "tunnel" ] && [ "$STATUS" != "redirect" ]; then
+            echo "ERROR: Cobalt failed -> $RESPONSE"
             exit 1
           fi
 
           if [ -n "$CUSTOM_NAME" ]; then
-            OUTPUT_TEMPLATE="${CUSTOM_NAME}.%(ext)s"
+            EXT="${DEFAULT_FILENAME##*.}"
+            OUT_FILE="${CUSTOM_NAME}.${EXT}"
           else
-            OUTPUT_TEMPLATE="%(title)s.%(ext)s"
+            OUT_FILE="$DEFAULT_FILENAME"
           fi
 
-          if [ "$RES" = "audio-only" ]; then
-            yt-dlp \
-              --cookies "$COOKIE_FILE" \
-              --extractor-args "youtube:player_client=mweb,web" \
-              -x --audio-format mp3 \
-              --restrict-filenames \
-              -o "$OUTPUT_TEMPLATE" \
-              "$VIDEO_URL"
-          else
-            yt-dlp \
-              --cookies "$COOKIE_FILE" \
-              --extractor-args "youtube:player_client=mweb,web" \
-              -f "bestvideo[height<=${RES}]+bestaudio/best[height<=${RES}]/best" \
-              --merge-output-format mp4 \
-              --restrict-filenames \
-              -o "$OUTPUT_TEMPLATE" \
-              "$VIDEO_URL"
-          fi
-
-          rm -f "$COOKIE_FILE"
+          curl -L --fail "$DOWNLOAD_URL" -o "$OUT_FILE"
+          ls -lh "$OUT_FILE"
 
       - name: Commit and push video to repository
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@://github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           git commit -m "Download video"
           git push --force
