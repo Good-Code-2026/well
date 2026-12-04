@@ -12,6 +12,8 @@ Performance notes:
 - GZipMiddleware compresses JSON/HTML/text responses.
 - uvloop + httptools are auto-detected for extra throughput.
 - Path traversal check uses Path.relative_to (safe).
+- No ORJSON dependency: FastAPI's Pydantic serializer is faster and
+  produces no deprecation warnings on modern versions.
 """
 import os, json, time, uuid, secrets, asyncio, mimetypes
 from pathlib import Path
@@ -51,11 +53,6 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import (
     PlainTextResponse, FileResponse, RedirectResponse, HTMLResponse, JSONResponse,
 )
-try:
-    from fastapi.responses import ORJSONResponse as _DefaultResp
-except Exception:
-    _DefaultResp = JSONResponse
-
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -156,7 +153,6 @@ app = SafeFastAPI(
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
-    default_response_class=_DefaultResp,
 )
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 security = HTTPBasic()
