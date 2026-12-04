@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""flow-mcp API gateway — final, performance-optimized version.
+"""flow-mcp API gateway — final, session-scoped project management.
 
-Performance notes:
-- SafeFastAPI bypasses FastAPI >=0.142's native telemetry middleware,
-  fixing the `get_logger() takes 1 positional argument` crash that
-  otherwise makes every request return HTTP 500.
-- flow_status is TTL-cached so dashboard/credits don't block on the
-  single-session MCP lock while a video generation is in flight.
-- Uploads are written off the event loop; downloads stream via
-  FileResponse with immutable cache headers.
-- GZipMiddleware compresses JSON/HTML/text responses.
-- uvloop + httptools are auto-detected for extra throughput.
-- Path traversal check uses Path.relative_to (safe).
-- No ORJSON dependency: FastAPI's Pydantic serializer is faster and
-  produces no deprecation warnings on modern versions.
+Design:
+- Exactly ONE project is created (or opened) per server run.
+  On the first generation request, the gateway ensures a project is
+  active; from then on that project is cached for the lifetime of the
+  process. Subsequent requests never create another project.
+  If the user manually closes the project in the Flow window, the
+  gateway re-opens the SAME project — it never creates a second one.
+- SafeFastAPI bypasses FastAPI >=0.142's native telemetry middleware
+  (fixes the `get_logger() takes 1 positional argument` 500).
 - MCP SDK 2.x compatible: read_timeout_seconds is a float, not timedelta.
+- No ORJSON dependency (Pydantic serializer is faster).
+- flow_status is TTL-cached; dashboard and /credits don't block on the
+  single MCP session lock during a long generation.
+- Uploads run off the event loop; downloads stream with immutable
+  cache headers; GZip compresses JSON/HTML/text.
+- Diagnostics: /dashboard/tools, /dashboard/projects, /healthz.
 """
-import os, json, time, uuid, secrets, asyncio, mimetypes
+import os, json, time, uuid, secrets, asyncio, mimetypes, logging
 from pathlib import Path
 from contextlib import asynccontextmanager, AsyncExitStack
 from string import Template
@@ -26,13 +28,7 @@ from urllib.parse import quote
 from fastapi import FastAPI
 
 class SafeFastAPI(FastAPI):
-    """FastAPI subclass that skips the native telemetry ASGI wrapper.
-
-    FastAPI >= 0.142 wraps every request in a telemetry middleware that
-    calls OpenTelemetry's get_logger() with an incompatible signature on
-    some installed versions, causing HTTP 500 on every request. We skip
-    that middleware entirely while keeping the rest of FastAPI intact.
-    """
+    """FastAPI subclass that skips the native telemetry ASGI wrapper."""
     async def __call__(self, scope, receive, send):
         scope["app"] = self
         stack = self.middleware_stack
@@ -58,13 +54,14 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 import uvicorn
 
+log = logging.getLogger("flow-gateway")
+
 # ─── config ──────────────────────────────────────────────────────────────
 FLOW_MCP_DIR = os.environ["FLOW_MCP_DIR"]
 FLOW_MCP_HOME = Path(os.environ.get("FLOW_MCP_HOME", str(Path.home() / ".flow-mcp")))
 OUTPUT_ROOT = Path(os.environ.get("FLOW_MCP_OUTPUT", str(Path.home() / "flow-mcp-out")))
 _OUTPUT_ROOT_RESOLVED = OUTPUT_ROOT.resolve()
 UPLOAD_DIR = OUTPUT_ROOT / "_uploads"
-PUBLIC_HOSTNAME = os.environ.get("PUBLIC_HOSTNAME", "localhost")
 PORT = int(os.environ.get("GATEWAY_PORT", "8000"))
 DASH_USER = os.environ.get("DASHBOARD_USER", "admin")
 DASH_PASS = os.environ.get("DASHBOARD_PASSWORD") or os.environ.get("PROFILE_ENC_PASSWORD", "")
@@ -73,6 +70,9 @@ STATUS_CACHE_TTL = float(os.environ.get("STATUS_CACHE_TTL", "5"))
 GENERATE_TIMEOUT = float(os.environ.get("GENERATE_TIMEOUT", "900"))
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", str(50 * 1024 * 1024)))
 MCP_TOOL_TIMEOUT = float(os.environ.get("MCP_TOOL_TIMEOUT", "180"))
+MCP_QUICK_TIMEOUT = float(os.environ.get("MCP_QUICK_TIMEOUT", "30"))
+AUTO_CREATE_PROJECT = os.environ.get("FLOW_PROJECT_AUTOCREATE", "1") == "1"
+DEFAULT_PROJECT = os.environ.get("FLOW_DEFAULT_PROJECT", "api")
 
 STATE_FILE = FLOW_MCP_HOME / "gateway-state.json"
 OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
@@ -95,8 +95,15 @@ save_state(STATE)
 
 SESSION: ClientSession | None = None
 LOCK = asyncio.Lock()
+PROJECT_LOCK = asyncio.Lock()
+TOOLS_CACHE: dict | None = None
 
-# ─── TTL cache (async, safe) ─────────────────────────────────────────────
+# Session-scoped project state — one project per server run.
+_SESSION_PROJECT_NAME: str | None = None
+_SESSION_PROJECT_READY: bool = False
+_SESSION_CREATE_USED: bool = False
+
+# ─── TTL cache ───────────────────────────────────────────────────────────
 class TTLCache:
     def __init__(self, ttl: float):
         self.ttl = ttl
@@ -130,7 +137,10 @@ STATUS_CACHE = TTLCache(STATUS_CACHE_TTL)
 # ─── lifespan ────────────────────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app):
-    global SESSION
+    global SESSION, _SESSION_PROJECT_NAME, _SESSION_PROJECT_READY, _SESSION_CREATE_USED
+    _SESSION_PROJECT_NAME = None
+    _SESSION_PROJECT_READY = False
+    _SESSION_CREATE_USED = False
     stack = AsyncExitStack()
     params = StdioServerParameters(
         command="node",
@@ -162,12 +172,13 @@ security = HTTPBasic()
 def _text(res):
     return "\n".join(c.text for c in res.content if getattr(c, "type", None) == "text")
 
-async def call(name, args):
+async def call(name, args, timeout: float | None = None):
     if SESSION is None:
         raise HTTPException(503, "engine not ready")
     async with LOCK:
         res = await SESSION.call_tool(
-            name, args, read_timeout_seconds=MCP_TOOL_TIMEOUT  # float, not timedelta
+            name, args,
+            read_timeout_seconds=timeout if timeout is not None else MCP_TOOL_TIMEOUT,
         )
     if getattr(res, "isError", False):
         raise HTTPException(502, _text(res) or "engine error")
@@ -178,7 +189,6 @@ async def call(name, args):
         return {"raw": t}
 
 async def get_status(detailed: bool):
-    """TTL-cached flow_status so dashboard/credits don't block on LOCK."""
     key = ("status", bool(detailed))
     cached = await STATUS_CACHE.get(key)
     if cached is not None:
@@ -186,6 +196,174 @@ async def get_status(detailed: bool):
     s = await call("flow_status", {"detailed": detailed})
     await STATUS_CACHE.set(key, s)
     return s
+
+async def _list_tools_meta(force: bool = False) -> dict:
+    global TOOLS_CACHE
+    if TOOLS_CACHE is not None and not force:
+        return TOOLS_CACHE
+    if SESSION is None:
+        return {}
+    try:
+        async with LOCK:
+            async with asyncio.timeout(MCP_QUICK_TIMEOUT):
+                res = await SESSION.list_tools()
+        tools_list = getattr(res, "tools", None) or []
+        TOOLS_CACHE = {
+            (getattr(t, "name", None) or getattr(t, "toolName", None) or str(t)): t
+            for t in tools_list
+        }
+    except Exception as e:
+        log.warning("flow-gateway: list_tools failed: %s", e)
+        TOOLS_CACHE = {}
+    return TOOLS_CACHE
+
+# ─── session-scoped project management ───────────────────────────────────
+OPEN_TOOL_NAMES = (
+    "flow_open_project", "flow_use_project", "flow_select_project",
+    "flow_open", "flow_switch_project",
+)
+CREATE_TOOL_NAMES = (
+    "flow_create_project", "flow_new_project", "flow_create",
+)
+LIST_TOOL_NAMES = (
+    "flow_projects", "flow_list_projects", "flow_list",
+)
+PROJECT_ARG_VARIANTS = (
+    {"project": None},
+    {"name": None},
+    {"projectName": None},
+    {"title": None},
+)
+
+async def _verify_in_project(retries: int = 3, delay: float = 1.0) -> dict | None:
+    """Poll flow_status until inProject, or give up."""
+    for i in range(retries):
+        s = await call("flow_status", {"detailed": True}, timeout=MCP_QUICK_TIMEOUT)
+        await STATUS_CACHE.set(("status", True), s)
+        if (s.get("flow") or {}).get("inProject"):
+            return s
+        if i < retries - 1:
+            await asyncio.sleep(delay)
+    return None
+
+async def _try_open_project(name: str) -> dict | None:
+    tools = await _list_tools_meta()
+    for tool_name in OPEN_TOOL_NAMES:
+        if tool_name not in tools:
+            continue
+        for template in PROJECT_ARG_VARIANTS:
+            args = {k: (name if v is None else v) for k, v in template.items()}
+            try:
+                log.info("flow-gateway: opening project via %s(%s)", tool_name, args)
+                await call(tool_name, args, timeout=MCP_QUICK_TIMEOUT)
+                s = await _verify_in_project()
+                if s:
+                    return s
+            except HTTPException as e:
+                log.info("flow-gateway: %s failed: %s", tool_name, e.detail)
+                continue
+    return None
+
+async def _try_create_project(name: str) -> dict | None:
+    tools = await _list_tools_meta()
+    for tool_name in CREATE_TOOL_NAMES:
+        if tool_name not in tools:
+            continue
+        for template in PROJECT_ARG_VARIANTS:
+            args = {k: (name if v is None else v) for k, v in template.items()}
+            try:
+                log.info("flow-gateway: creating project via %s(%s)", tool_name, args)
+                await call(tool_name, args, timeout=MCP_QUICK_TIMEOUT)
+                s = await _verify_in_project()
+                if s:
+                    return s
+            except HTTPException as e:
+                log.info("flow-gateway: %s failed: %s", tool_name, e.detail)
+                continue
+    return None
+
+async def ensure_project(project_name: str) -> dict:
+    """Ensure a project is active. At most ONE project is created per
+    server run; the resulting project is cached for the process lifetime.
+    """
+    global _SESSION_PROJECT_NAME, _SESSION_PROJECT_READY, _SESSION_CREATE_USED
+
+    async with PROJECT_LOCK:
+        # Fast path: ready and still in project
+        if _SESSION_PROJECT_READY:
+            s = await call("flow_status", {"detailed": True}, timeout=MCP_QUICK_TIMEOUT)
+            await STATUS_CACHE.set(("status", True), s)
+            flow = s.get("flow") or {}
+            if flow.get("inProject"):
+                if project_name and project_name != _SESSION_PROJECT_NAME:
+                    log.info(
+                        "flow-gateway: body project='%s' ignored; using session project '%s'",
+                        project_name, _SESSION_PROJECT_NAME,
+                    )
+                return s
+            # Project closed externally — re-open the SAME project, never create a new one.
+            log.info(
+                "flow-gateway: project '%s' closed externally; re-opening (no new create)",
+                _SESSION_PROJECT_NAME,
+            )
+            reopened = await _try_open_project(_SESSION_PROJECT_NAME)
+            if reopened:
+                return reopened
+            raise HTTPException(
+                503,
+                f"session project '{_SESSION_PROJECT_NAME}' is no longer openable, "
+                "and the gateway will not create a second project in this server run. "
+                "Restart the gateway to start a fresh session project.",
+            )
+
+        # First call this server run
+        _SESSION_PROJECT_NAME = project_name or DEFAULT_PROJECT
+        s = await call("flow_status", {"detailed": True}, timeout=MCP_QUICK_TIMEOUT)
+        await STATUS_CACHE.set(("status", True), s)
+        flow = s.get("flow") or {}
+
+        if not flow.get("signedIn"):
+            raise HTTPException(
+                503,
+                f"flow is not signed in. Open {flow.get('url') or 'flow.google.com'} "
+                "in the Flow Chrome window and sign in, then retry.",
+            )
+
+        if flow.get("inProject"):
+            _SESSION_PROJECT_READY = True
+            log.info(
+                "flow-gateway: already in a project; locking it in as session project for this run"
+            )
+            return s
+
+        opened = await _try_open_project(_SESSION_PROJECT_NAME)
+        if opened:
+            _SESSION_PROJECT_READY = True
+            log.info(
+                "flow-gateway: session project '%s' ready (opened)", _SESSION_PROJECT_NAME
+            )
+            return opened
+
+        if AUTO_CREATE_PROJECT and not _SESSION_CREATE_USED:
+            _SESSION_CREATE_USED = True  # one create attempt max per server run
+            created = await _try_create_project(_SESSION_PROJECT_NAME)
+            if created:
+                _SESSION_PROJECT_READY = True
+                log.info(
+                    "flow-gateway: session project '%s' ready (created once this run)",
+                    _SESSION_PROJECT_NAME,
+                )
+                return created
+
+        tools = await _list_tools_meta()
+        raise HTTPException(
+            503,
+            "engine is signed in but no project could be opened or created. "
+            f"Requested session project: '{_SESSION_PROJECT_NAME}'. "
+            f"Available MCP tools: {sorted(tools.keys()) or '(none visible)'}. "
+            "Open or create a project manually in the Flow Chrome window, or set "
+            "FLOW_DEFAULT_PROJECT to an existing project.",
+        )
 
 # ─── URL / auth helpers ──────────────────────────────────────────────────
 def base_url(req: Request):
@@ -213,9 +391,7 @@ def auth(cred: HTTPBasicCredentials = Depends(security)):
         and secrets.compare_digest(cred.password, DASH_PASS)
     )
     if not ok:
-        raise HTTPException(
-            401, "unauthorized", headers={"WWW-Authenticate": "Basic"}
-        )
+        raise HTTPException(401, "unauthorized", headers={"WWW-Authenticate": "Basic"})
     return cred
 
 # ─── models text ─────────────────────────────────────────────────────────
@@ -232,13 +408,25 @@ async def root():
 
 @app.get("/healthz")
 async def healthz():
-    return {
+    info = {
         "ok": SESSION is not None,
         "engine": "ready" if SESSION is not None else "not_ready",
         "auth_user": DASH_USER,
         "auth_pass_set": bool(DASH_PASS),
         "mcp_tool_timeout_seconds": MCP_TOOL_TIMEOUT,
+        "auto_create_project": AUTO_CREATE_PROJECT,
+        "default_project": DEFAULT_PROJECT,
+        "session_project": _SESSION_PROJECT_NAME,
+        "session_project_ready": _SESSION_PROJECT_READY,
+        "session_create_used": _SESSION_CREATE_USED,
     }
+    if SESSION is not None:
+        try:
+            s = await get_status(detailed=False)
+            info["flow"] = s.get("flow", {})
+        except Exception as e:
+            info["flow_error"] = str(e)
+    return info
 
 @app.get("/{prefix}/llms.txt")
 async def llms(prefix: str, req: Request):
@@ -249,11 +437,12 @@ async def llms(prefix: str, req: Request):
         "Endpoints (all under the current secret base above):",
         f"  POST {b}/generate/image   JSON {{prompt, aspect_ratio?, model?, reference_ids?[]}}",
         f"  POST {b}/generate/video   JSON {{prompt, aspect_ratio?, duration?, resolution?, model?, max_credits?, first_frame_id?, reference_ids?[]}}",
-        f"  POST {b}/upload/reference multipart file -> {{id}}  (use id in reference_ids / first_frame_id)",
+        f"  POST {b}/upload/reference multipart file -> {{id}}",
         f"  GET  {b}/credits          remaining credits / plan",
         f"  GET  {b}/files/<rel>      download a generated file", "",
-        "Every generate response includes credits_remaining and file URLs.",
-        "The secret path segment can be reset from the dashboard; llms.txt links always reflect the current path.", "",
+        "The gateway manages a single project for the whole server run: it "
+        "opens (or creates once) the session project on the first generation "
+        "and reuses it thereafter. Restart the gateway to start a new one.", "",
     ]
     if STATE["show_models"]:
         lines += [MODELS_TEXT, ""]
@@ -296,10 +485,11 @@ def resolve_refs(ids):
     return out
 
 async def generate(req: Request, scene: dict, project: str):
+    await ensure_project(project)  # session-scoped: at most one project per run
     gen = await call("flow_generate", {"project": project, "scenes": [scene]})
     ids = [j["id"] for j in gen.get("jobs", [])]
     if not ids:
-        raise HTTPException(502, "engine returned no jobs")
+        raise HTTPException(502, f"engine returned no jobs: {gen}")
 
     last: dict = {}
     deadline = time.monotonic() + GENERATE_TIMEOUT
@@ -328,6 +518,7 @@ async def generate(req: Request, scene: dict, project: str):
         "files": [u for u in (file_url(req, f) for f in files) if u],
         "credits_remaining": flow.get("credits"),
         "flow": flow,
+        "session_project": _SESSION_PROJECT_NAME,
     }
 
 @app.post("/{prefix}/generate/image")
@@ -341,7 +532,7 @@ async def gen_image(prefix: str, req: Request, body: dict):
             scene[k] = body[k]
     if body.get("reference_ids"):
         scene["reference_images"] = resolve_refs(body["reference_ids"])
-    return await generate(req, scene, body.get("project", "api"))
+    return await generate(req, scene, body.get("project") or DEFAULT_PROJECT)
 
 @app.post("/{prefix}/generate/video")
 async def gen_video(prefix: str, req: Request, body: dict):
@@ -363,7 +554,7 @@ async def gen_video(prefix: str, req: Request, body: dict):
         scene["first_frame"] = STATE["refs"][ff]
     if body.get("reference_ids"):
         scene["reference_images"] = resolve_refs(body["reference_ids"])
-    return await generate(req, scene, body.get("project", "api"))
+    return await generate(req, scene, body.get("project") or DEFAULT_PROJECT)
 
 @app.get("/{prefix}/files/{rel:path}")
 async def files(prefix: str, rel: str):
@@ -377,8 +568,7 @@ async def files(prefix: str, rel: str):
         raise HTTPException(404, "not found")
     media = mimetypes.guess_type(p)[0] or "application/octet-stream"
     return FileResponse(
-        p,
-        media_type=media,
+        p, media_type=media,
         headers={"Cache-Control": "public, max-age=31536000, immutable"},
     )
 
@@ -388,8 +578,7 @@ DASH = Template("""<!doctype html><html><head><meta charset=utf-8><title>flow-mc
 .card{background:#11161d;border:1px solid #232a33;border-radius:12px;padding:16px;margin:0 0 16px;max-width:860px}
 h1{font-size:20px}code{background:#0b0f14;padding:2px 6px;border-radius:6px;word-break:break-all}
 button{background:#238636;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;margin-right:8px}
-button.alt{background:#1f6feb}input{background:#0b0f14;color:#e6edf3;border:1px solid #232a33;border-radius:8px;padding:8px;width:100%}
-label{display:block;margin:8px 0}small{color:#8b949e}</style></head><body>
+button.alt{background:#1f6feb}small{color:#8b949e}</style></head><body>
 <h1>flow-mcp API gateway</h1>
 <div class=card><b>Public base</b><br><code>$base</code><br><br>
 <b>API base (secret path)</b><br><code>$api</code><br><br>
@@ -399,7 +588,9 @@ label{display:block;margin:8px 0}small{color:#8b949e}</style></head><body>
 <button>Reset secret path</button></form>
 <form method=post action=/dashboard/toggle style=display:inline>
 <button class=alt>Toggle models/credits in llms.txt (now: $show)</button></form>
-<br><small>Reset changes the API path immediately; llms.txt links follow it. Dashboard URL stays the same.</small></div>
+<br><small>Diagnostics: <a href="/dashboard/status">/dashboard/status</a>,
+<a href="/dashboard/tools">/dashboard/tools</a>,
+<a href="/dashboard/projects">/dashboard/projects</a></small></div>
 <div class=card><b>Engine status</b><pre id=status>loading…</pre></div>
 <script>fetch('/dashboard/status').then(r=>r.json()).then(j=>{document.getElementById('status').textContent=JSON.stringify(j,null,2)}).catch(e=>{document.getElementById('status').textContent='error: '+e})</script>
 </body></html>""")
@@ -439,10 +630,54 @@ async def dash_status(_=Depends(auth)):
         "show_models": STATE["show_models"],
         "flow": flow,
         "cached_for_seconds": STATUS_CACHE_TTL,
+        "auto_create_project": AUTO_CREATE_PROJECT,
+        "default_project": DEFAULT_PROJECT,
+        "session_project": _SESSION_PROJECT_NAME,
+        "session_project_ready": _SESSION_PROJECT_READY,
+        "session_create_used": _SESSION_CREATE_USED,
     }
+
+@app.get("/dashboard/tools")
+async def dash_tools(_=Depends(auth)):
+    if SESSION is None:
+        raise HTTPException(503, "engine not ready")
+    tools = await _list_tools_meta(force=True)
+    return {
+        "count": len(tools),
+        "names": sorted(tools.keys()),
+        "tools": [
+            {
+                "name": name,
+                "description": getattr(t, "description", "") or "",
+                "schema": getattr(t, "inputSchema", None) or getattr(t, "input_schema", None),
+            }
+            for name, t in sorted(tools.items())
+        ],
+    }
+
+@app.get("/dashboard/projects")
+async def dash_projects(_=Depends(auth)):
+    if SESSION is None:
+        raise HTTPException(503, "engine not ready")
+    tools = await _list_tools_meta()
+    for name in LIST_TOOL_NAMES:
+        if name in tools:
+            try:
+                result = await call(name, {}, timeout=MCP_QUICK_TIMEOUT)
+                return {"tool": name, "result": result}
+            except HTTPException as e:
+                return {"tool": name, "error": e.detail}
+    raise HTTPException(
+        404,
+        "no project-listing tool found. Available: " + ", ".join(sorted(tools.keys())),
+    )
 
 # ─── run ─────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
+    logging.basicConfig(
+        level=os.environ.get("LOG_LEVEL", "INFO"),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     kw = {"log_level": "info"}
     try:
         import uvloop  # noqa: F401
