@@ -49,6 +49,12 @@ jobs:
           cookies: ${{ secrets.YOUTUBE_COOKIES }}
           enable: false
 
+      - name: Start bgutil PO Token Server & Install yt-dlp Plugin
+        run: |
+          pip install -U bgutil-ytdlp-pot-provider
+          docker run -d --name bgutil-provider -p 4416:4416 brainicism/bgutil-ytdlp-pot-provider:latest
+          sleep 3
+
       - name: Download video
         env:
           VIDEO_URL: ${{ inputs.url }}
@@ -58,9 +64,12 @@ jobs:
           COOKIE_FILE="$HOME/.cache/yt-dlp/youtube/cookies.txt"
 
           if [ ! -s "$COOKIE_FILE" ]; then
-            echo "ERROR: cookies.txt is empty! Check that your YOUTUBE_COOKIES repository secret is set and Base64-encoded."
+            echo "ERROR: cookies.txt is empty! Check your YOUTUBE_COOKIES secret."
             exit 1
           fi
+
+          # Normalize Windows CRLF line endings to LF just in case
+          sed -i 's/\r$//' "$COOKIE_FILE"
 
           if [ -n "$CUSTOM_NAME" ]; then
             OUTPUT_TEMPLATE="${CUSTOM_NAME}.%(ext)s"
@@ -88,7 +97,7 @@ jobs:
       - name: Commit and push video to repository
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@://github.com"
           git add -A
           git commit -m "Download video"
           git push --force
