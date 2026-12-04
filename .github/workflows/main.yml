@@ -97,9 +97,14 @@ jobs:
           docker network create cobalt-net
 
           # Official PO token / visitor data generator (listens on 8080)
+          # FIX: Added --cap-add=SYS_ADMIN, --security-opt seccomp=unconfined, and --shm-size=1g
+          # so Chromium can start its sandbox inside the root-owned container.
           docker run -d \
             --name yt-session-generator \
             --network cobalt-net \
+            --cap-add=SYS_ADMIN \
+            --security-opt seccomp=unconfined \
+            --shm-size=1g \
             -p 127.0.0.1:8080:8080 \
             ghcr.io/imputnet/yt-session-generator:webserver
 
@@ -115,7 +120,7 @@ jobs:
 
           echo "Waiting for session generator (PO token)..."
           ok=0
-          for i in $(seq 1 45); do
+          for i in $(seq 1 60); do   # Increased timeout from 45 to 60 attempts
             if curl -sf http://localhost:8080/token >/dev/null 2>&1; then
               echo "Session generator is ready."
               ok=1
@@ -176,6 +181,8 @@ jobs:
           DOWNLOAD_URL=$(echo "$RESPONSE" | jq -r '.url // empty')
           DEFAULT_FILENAME=$(echo "$RESPONSE" | jq -r '.filename // "video.mp4"')
 
+          # Cobalt can return either a "tunnel" or a "redirect" status for a valid download URL.
+          # See docs/api.md: both statuses include a usable "url" field.
           if { [ "$STATUS" != "tunnel" ] && [ "$STATUS" != "redirect" ]; } || [ -z "$DOWNLOAD_URL" ]; then
             echo "::error::Cobalt failed (status: $STATUS) -> $(echo "$RESPONSE" | jq -r '.error.code // .')"
             docker logs cobalt || true
