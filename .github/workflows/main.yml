@@ -12,21 +12,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Chrome, noVNC, Cloudflared & uv
+      - name: Install Chrome, noVNC & uv
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb x11vnc fluxbox novnc websockify openssl
-          wget -q https://google.com
-          sudo dpkg -i google-chrome-stable_current_amd64.deb || sudo apt-get install -f -y
-          wget -q https://github.com
-          sudo dpkg -i cloudflared-linux-amd64.deb
+          curl -fsSL -o /tmp/chrome.deb https://google.com
+          sudo apt-get install -y /tmp/chrome.deb
           curl -LsSf https://astral.sh | sh
           echo "$HOME/.local/bin" >> $GITHUB_PATH
 
       - name: Install gflow-cli
         run: uv tool install gflow-cli
 
-      - name: Start Browser VNC & Login
+      - name: Start Virtual Desktop & noVNC
         run: |
           export DISPLAY=:99
           Xvfb :99 -screen 0 1920x1080x24 &
@@ -35,18 +33,26 @@ jobs:
           x11vnc -display :99 -forever -nopw -rfbport 5900 -shared &
           websockify --web=/usr/share/novnc/ 6080 localhost:5900 &
 
-          cloudflared tunnel --url http://localhost:6080 > /tmp/cf.log 2>&1 &
-          sleep 5
-          echo "=========================================================="
-          echo "OPEN THIS LINK IN YOUR BROWSER:"
-          grep -o 'https://[a-zA-Z0-9.-]*\.trycloudflare\.com' /tmp/cf.log | head -n 1 | awk '{print $1 "/vnc.html"}'
-          echo "=========================================================="
-          echo "1. Log into Google inside Chrome."
-          echo "2. Open chrome://extensions and install/load your extension."
-          echo "3. Close Chrome completely when finished."
+      - name: Setup cloudflared
+        uses: AnimMouse/setup-cloudflared@v2
 
-          # Launch gflow Chrome login (waits until you close Chrome)
-          gflow auth login --browser chrome
+      - name: Start Cloudflare Quick Tunnel
+        uses: AnimMouse/setup-cloudflared/tunnel@v2
+        with:
+          url: http://localhost:6080
+
+      - name: Launch Chrome Login
+        run: |
+          echo "=========================================================="
+          echo "1. Copy the https://*.trycloudflare.com URL from the step above"
+          echo "2. Open it in your browser with /vnc.html at the end"
+          echo "3. Log into Google, add your extension, then CLOSE Chrome"
+          echo "=========================================================="
+          DISPLAY=:99 gflow auth login --browser chrome
+
+      - name: Shutdown Cloudflare Tunnel
+        if: always()
+        uses: AnimMouse/setup-cloudflared/shutdown@v2
 
       - name: Clean, Compress & Encrypt Profile
         env:
@@ -64,7 +70,7 @@ jobs:
       - name: Commit Encrypted Profile to Repo
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@://github.com"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
           git add auth/gflow-profile.tar.gz.enc
           git commit -m "chore: update encrypted gflow Chrome profile"
           git push
