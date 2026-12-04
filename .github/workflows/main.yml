@@ -16,6 +16,7 @@ jobs:
     timeout-minutes: 60
     env:
       ENC_PASS: ${{ secrets.PROFILE_ENC_PASSWORD }}
+      NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}   # optional: if set, ngrok is tried first
       FLOW_MCP_CHROME: /usr/bin/google-chrome
       FLOW_MCP_CDP_PORT: "9333"
       ONNXRUNTIME_NODE_INSTALL_CUDA: "skip"   # CPU-only runner: never fetch CUDA binaries (404)
@@ -93,11 +94,12 @@ jobs:
       - name: Install cloudflared
         uses: AnimMouse/setup-cloudflared@v2
 
-      - name: Open tunnel (Cloudflare -> localhost.run -> pinggy) + publish link
+      - name: Open tunnel (ngrok? -> Cloudflare -> pinggy -> serveo -> localtunnel) + publish link
         run: |
           set -euo pipefail
           URL=""
           PROVIDER=""
+          LT_PASSWORD=""
 
           wait_url() { # $1=logfile $2=regex $3=tries(x2s)
             local log="$1" re="$2" n="$3" u=""
@@ -109,29 +111,34 @@ jobs:
             return 1
           }
 
-          # 1) Cloudflare quick tunnel (429 rate-limits are common from runner IPs -> retry, then fall back)
-          for attempt in 1 2; do
-            : > /tmp/cloudflared.log
-            nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6080 > /tmp/cloudflared.log 2>&1 &
-            if URL=$(wait_url /tmp/cloudflared.log 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' 10); then
-              PROVIDER="cloudflare"; break
-            fi
-            pkill -TERM -f 'cloudflared tunnel' || true
-            echo "Cloudflare attempt $attempt failed (usually HTTP 429 from runner IPs)."
-            sleep 8
-          done
-
-          # 2) localhost.run - SSH reverse tunnel, no account needed
-          if [ -z "$URL" ]; then
-            nohup ssh -n -N -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-              -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -o ConnectTimeout=15 \
-              -R 80:localhost:6080 nokey@localhost.run > /tmp/localhost-run.log 2>&1 &
-            if URL=$(wait_url /tmp/localhost-run.log 'https://[a-zA-Z0-9.-]+\.(lhr\.life|localhost\.run)' 20); then
-              PROVIDER="localhost.run"
-            fi
+          # 0) ngrok - only if you added the NGROK_AUTHTOKEN secret (free account; most reliable)
+          if [ -n "${NGROK_AUTHTOKEN:-}" ]; then
+            curl -fsSL -o /tmp/ngrok.tgz https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz
+            tar -xzf /tmp/ngrok.tgz -C /tmp ngrok
+            nohup /tmp/ngrok http 6080 --authtoken "$NGROK_AUTHTOKEN" --log=stdout > /tmp/ngrok.log 2>&1 &
+            for _ in $(seq 1 30); do
+              U=$(curl -fsS --max-time 2 http://127.0.0.1:4040/api/tunnels 2>/dev/null \
+                  | grep -oE 'https://[a-zA-Z0-9.-]+\.ngrok(-free)?\.(app|io|dev)' | head -n1 || true)
+              if [ -n "$U" ]; then URL="$U"; PROVIDER="ngrok"; break; fi
+              sleep 2
+            done
           fi
 
-          # 3) pinggy.io - SSH over 443, no account, ~60 min session
+          # 1) Cloudflare quick tunnel (429 from runner IPs is common -> retry, then fall back)
+          if [ -z "$URL" ]; then
+            for attempt in 1 2; do
+              : > /tmp/cloudflared.log
+              nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6080 > /tmp/cloudflared.log 2>&1 &
+              if URL=$(wait_url /tmp/cloudflared.log 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' 10); then
+                PROVIDER="cloudflare"; break
+              fi
+              pkill -TERM -f 'cloudflared tunnel' || true
+              echo "Cloudflare attempt $attempt failed (usually HTTP 429 from runner IPs)."
+              sleep 8
+            done
+          fi
+
+          # 2) pinggy.io - SSH over 443, no account, ~60 min, one click-through screening page
           if [ -z "$URL" ]; then
             nohup ssh -n -N -T -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
               -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -o ConnectTimeout=15 \
@@ -141,9 +148,28 @@ jobs:
             fi
           fi
 
+          # 3) serveo.net - SSH, no account, no interstitial (sometimes offline)
+          if [ -z "$URL" ]; then
+            nohup ssh -n -N -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -o ConnectTimeout=15 \
+              -R 80:localhost:6080 serveo.net > /tmp/serveo.log 2>&1 &
+            if URL=$(wait_url /tmp/serveo.log 'https://[a-zA-Z0-9.-]+\.serveo(\.usercontent)?\.net' 12); then
+              PROVIDER="serveo"
+            fi
+          fi
+
+          # 4) localtunnel - no account; reminder page asks for the runner's public IP (printed below)
+          if [ -z "$URL" ]; then
+            nohup npx --yes localtunnel --port 6080 > /tmp/localtunnel.log 2>&1 &
+            if URL=$(wait_url /tmp/localtunnel.log 'https://[a-zA-Z0-9-]+\.loca\.lt' 30); then
+              PROVIDER="localtunnel"
+              LT_PASSWORD=$(curl -fsS --max-time 10 https://api.ipify.org 2>/dev/null || curl -fsS --max-time 10 https://ifconfig.me 2>/dev/null || echo "")
+            fi
+          fi
+
           if [ -z "$URL" ]; then
             echo "::error::All tunnel providers failed. Last log lines:"
-            tail -n 15 /tmp/cloudflared.log /tmp/localhost-run.log /tmp/pinggy.log 2>/dev/null || true
+            tail -n 15 /tmp/ngrok.log /tmp/cloudflared.log /tmp/pinggy.log /tmp/serveo.log /tmp/localtunnel.log 2>/dev/null || true
             exit 1
           fi
 
@@ -153,13 +179,17 @@ jobs:
             echo ""
             echo "1. Open: $VNC_URL"
             echo "2. VNC password = your \`PROFILE_ENC_PASSWORD\` secret (only its first 8 characters)."
-            echo "3. Chrome is already open on flow.google.com. Sign in to Google by hand."
-            echo "4. After sign-in, open (or create) a Flow project if you like - sign-in is detected automatically."
-            echo "5. Do NOT cancel this run - it closes Chrome cleanly, encrypts and commits the session next."
-            if [ "$PROVIDER" = "pinggy" ]; then echo ""; echo "Note: the free pinggy tunnel lasts ~60 minutes; finish sign-in before then."; fi
-            if [ "$PROVIDER" != "cloudflare" ]; then echo ""; echo "If the page shows a warning/continue screen, click through it to reach noVNC."; fi
+            case "$PROVIDER" in
+              ngrok) echo "3. On the ngrok warning page click **Visit Site** once." ;;
+              pinggy) echo "3. On the Pinggy screening page click **Continue** once. Free tunnel lasts ~60 minutes." ;;
+              localtunnel) echo "3. On the 'Tunnel Reminder' page enter this password (the runner's public IP): \`$LT_PASSWORD\`" ;;
+              *) echo "3. The desktop opens directly." ;;
+            esac
+            echo "4. Chrome is already open on flow.google.com. Sign in to Google by hand."
+            echo "5. After sign-in, open (or create) a Flow project if you like - sign-in is detected automatically."
+            echo "6. Do NOT cancel this run - it closes Chrome cleanly, encrypts and commits the session next."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "::notice::Open $VNC_URL (password = first 8 chars of PROFILE_ENC_PASSWORD)"
+          echo "::notice::Open $VNC_URL (tunnel: $PROVIDER; VNC password = first 8 chars of PROFILE_ENC_PASSWORD)"
 
       - name: Launch the flow-mcp Chrome window (npm run login)
         run: |
@@ -215,8 +245,10 @@ jobs:
         if: always()
         run: |
           pkill -TERM -f 'cloudflared tunnel' || true
-          pkill -TERM -f 'nokey@localhost.run' || true
+          pkill -TERM -f '/tmp/ngrok http' || true
           pkill -TERM -f 'a.pinggy.io' || true
+          pkill -TERM -f 'serveo.net' || true
+          pkill -TERM -f 'localtunnel' || true
           pkill -TERM x11vnc || true
           pkill -TERM -f websockify || true
           sleep 2
