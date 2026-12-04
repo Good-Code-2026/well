@@ -49,8 +49,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Start the WARP container with the permissions required for its network interface.
-          # These flags are taken from the official caomingjun/warp setup guide.
+          # Start the WARP container with the required permissions.
+          # Flags are per the official caomingjun/warp setup guide.
           docker run -d \
             --name warp \
             --restart unless-stopped \
@@ -66,7 +66,7 @@ jobs:
 
           echo "Waiting for WARP proxy to become ready..."
           # The proxy is ready when a request through it reports "warp=on".
-          for i in $(seq 1 30); do
+          for i in $(seq 1 60); do # Increased timeout for slower CI environments
             if curl --proxy http://127.0.0.1:1080 -s https://www.cloudflare.com/cdn-cgi/trace | grep -q 'warp=on'; then
               echo "WARP proxy is ready."
               exit 0
@@ -78,20 +78,34 @@ jobs:
           docker logs warp || true
           exit 1
 
-      - name: Set up Python and JavaScript runtime for yt-dlp
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install Deno (JavaScript runtime for yt-dlp)
-        uses: denoland/setup-deno@v2
-        with:
-          deno-version: v2.x
-
-      - name: Install/Upgrade yt-dlp
+      - name: Install ffmpeg and yt-dlp
         run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
           python3 -m pip install -U yt-dlp
           yt-dlp --version
+
+      - name: Rotate WARP IP if YouTube is blocked
+        run: |
+          set -euo pipefail
+          echo "Testing YouTube access through WARP..."
+          STATUS=$(curl -x http://127.0.0.1:1080 -s -o /dev/null -w "%{http_code}" "https://www.youtube.com/watch?v=dQw4w9WgXcQ" || echo "000")
+          echo "YouTube returned HTTP status: $STATUS"
+
+          if [ "$STATUS" != "200" ]; then
+            echo "YouTube appears to be blocking this WARP IP (status $STATUS). Rotating registration..."
+            docker exec warp warp-cli registration delete 2>/dev/null || true
+            docker exec warp warp-cli registration new
+            docker exec warp warp-cli connect
+            sleep 5
+            # Verify the rotation succeeded
+            NEW_STATUS=$(curl -x http://127.0.0.1:1080 -s -o /dev/null -w "%{http_code}" "https://www.youtube.com/watch?v=dQw4w9WgXcQ" || echo "000")
+            echo "YouTube returned HTTP status after rotation: $NEW_STATUS"
+            if [ "$NEW_STATUS" != "200" ]; then
+              echo "::warning::WARP IP rotation did not resolve the block. The download may still fail."
+            fi
+          else
+            echo "YouTube is accessible through the WARP proxy."
+          fi
 
       - name: Download video via yt-dlp through WARP proxy
         env:
@@ -104,8 +118,7 @@ jobs:
           # Sanitize a custom filename if one was provided.
           sanitize() { printf '%s' "$1" | tr -d '\n' | sed 's#[/\\:*?"<>|]#_#g'; }
 
-          # Build the output template. If a custom name is given, use it; otherwise
-          # rely on yt-dlp's default title-based naming.
+          # Build the output template.
           if [ -n "${CUSTOM_NAME:-}" ]; then
             SAFE_NAME="$(sanitize "$CUSTOM_NAME")"
             OUTPUT_TEMPLATE="${SAFE_NAME}.%(ext)s"
@@ -113,13 +126,10 @@ jobs:
             OUTPUT_TEMPLATE="%(title)s.%(ext)s"
           fi
 
-          # Build the format selection string based on the requested resolution.
-          # 'audio-only' uses the best audio stream; otherwise, we request the best
-          # video up to the chosen height plus the best audio.
+          # Build the format selection string.
           if [ "$RES" = "audio-only" ]; then
             FORMAT_SELECTOR="bestaudio"
           else
-            # For 2160p/1440p, prefer vp9/av1 codecs to ensure those resolutions are available.
             if [ "$RES" -gt 1080 ]; then
               FORMAT_SELECTOR="bestvideo[height<=${RES}][vcodec^=vp9]+bestaudio/bestvideo[height<=${RES}]+bestaudio/best[height<=${RES}]"
             else
@@ -135,13 +145,13 @@ jobs:
             --retries 10 \
             --fragment-retries 10 \
             --no-playlist \
+            --sleep-requests 1 \
             --output "$OUTPUT_TEMPLATE" \
             "$VIDEO_URL"
 
-          # Identify the downloaded file to use in subsequent steps.
+          # Identify the downloaded file.
           DOWNLOADED_FILE=$(ls -1t *.mp4 *.mkv *.webm 2>/dev/null | head -n 1)
           if [ -z "$DOWNLOADED_FILE" ]; then
-            # Fallback for audio-only downloads
             DOWNLOADED_FILE=$(ls -1t *.m4a *.opus *.webm 2>/dev/null | head -n 1)
           fi
 
@@ -169,7 +179,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          # GitHub rejects files > 100 MB -> automatically use Git LFS for big files
           SIZE=$(stat -c%s "$OUT_FILE")
           if [ "$SIZE" -gt 95000000 ]; then
             echo "File is $((SIZE/1024/1024)) MB -> tracking with Git LFS"
