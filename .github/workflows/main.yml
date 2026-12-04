@@ -43,11 +43,10 @@ jobs:
       - name: Setup yt-dlp (includes FFmpeg, aria2 & EJS Node)
         uses: AnimMouse/setup-yt-dlp@v3
 
-      # Optional: Uncomment below if YouTube blocks datacenter IPs with a bot check
-      # - name: Setup yt-dlp YouTube cookies
-      #   uses: AnimMouse/setup-yt-dlp/cookies@v3
-      #   with:
-      #     cookies: ${{ secrets.YOUTUBE_COOKIES }}
+      - name: Setup yt-dlp YouTube cookies
+        uses: AnimMouse/setup-yt-dlp/cookies@v3
+        with:
+          cookies: ${{ secrets.YOUTUBE_COOKIES }}
 
       - name: Download video
         env:
