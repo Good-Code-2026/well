@@ -1,76 +1,170 @@
-name: 1. gflow Interactive Login & Save Encrypted Profile
-on: [workflow_dispatch]
+name: gflow Login & Save Session (remote)
+
+on:
+  workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: gflow-session-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  setup-and-encrypt:
+  login-and-save:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
+    env:
+      ENC_PASS: ${{ secrets.PROFILE_ENC_PASSWORD }}
+      GFLOW_CLI_PROFILE: "main"
+      GFLOW_CLI_AUTH_LOGIN_TIMEOUT: "2700"      # 45 min for remote sign-in (default is only 600 s)
+      GFLOW_CLI_BROWSER_WINDOW_POSITION: "0,0"
+      GFLOW_CLI_LOG_LEVEL: "INFO"
+      DO_NOT_TRACK: "1"
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Chrome, noVNC & uv
+      - name: Validate secret
         run: |
+          if [ -z "$ENC_PASS" ]; then
+            echo "::error::Add the PROFILE_ENC_PASSWORD secret first (Settings > Secrets and variables > Actions)."
+            exit 1
+          fi
+
+      - name: Install Chrome, desktop, uv, gflow-cli, Playwright Chromium
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
           sudo apt-get update
-          sudo apt-get install -y xvfb x11vnc fluxbox novnc websockify openssl
-          curl -fsSL -o /tmp/chrome.deb https://google.com
+          sudo apt-get install -y --no-install-recommends xvfb x11-utils x11vnc fluxbox novnc websockify
+          curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
           sudo apt-get install -y /tmp/chrome.deb
-          curl -LsSf https://astral.sh | sh
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
+          google-chrome --version
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          uv tool install gflow-cli
+          uv tool run --from gflow-cli playwright install --with-deps chromium
+          gflow --version || true
+          {
+            echo "GFLOW_CLI_HOME=$HOME/.local/share/gflow-cli"
+            echo "GFLOW_CLI_OUTPUT_DIR=$GITHUB_WORKSPACE/gflow-output"
+          } >> "$GITHUB_ENV"
 
-      - name: Install gflow-cli
-        run: uv tool install gflow-cli
-
-      - name: Start Virtual Desktop & noVNC
+      - name: Start virtual desktop + password-protected VNC
         run: |
+          set -euo pipefail
           export DISPLAY=:99
-          Xvfb :99 -screen 0 1920x1080x24 &
-          sleep 2
-          fluxbox &
-          x11vnc -display :99 -forever -nopw -rfbport 5900 -shared &
-          websockify --web=/usr/share/novnc/ 6080 localhost:5900 &
+          nohup Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp > /tmp/xvfb.log 2>&1 &
+          for _ in $(seq 1 30); do xdpyinfo -display :99 >/dev/null 2>&1 && break; sleep 0.5; done
+          xdpyinfo -display :99 >/dev/null 2>&1 || { echo "::error::Xvfb failed"; cat /tmp/xvfb.log; exit 1; }
+          nohup fluxbox > /tmp/fluxbox.log 2>&1 &
+          # VNC password = your secret (masked in logs). VNC auth uses only the first 8 chars.
+          x11vnc -storepasswd "$ENC_PASS" /tmp/vnc.pass
+          chmod 600 /tmp/vnc.pass
+          nohup x11vnc -display :99 -rfbauth /tmp/vnc.pass -rfbport 5900 \
+            -listen localhost -forever -shared -noxdamage > /tmp/x11vnc.log 2>&1 &
+          nohup websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5900 > /tmp/websockify.log 2>&1 &
+          for _ in $(seq 1 30); do (exec 3<>/dev/tcp/127.0.0.1/6080) 2>/dev/null && break; sleep 0.5; done
+          (exec 3<>/dev/tcp/127.0.0.1/6080) 2>/dev/null || { echo "::error::websockify failed"; cat /tmp/websockify.log; exit 1; }
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
 
-      - name: Setup cloudflared
+      - name: Install cloudflared
         uses: AnimMouse/setup-cloudflared@v2
 
-      - name: Start Cloudflare Quick Tunnel
-        uses: AnimMouse/setup-cloudflared/tunnel@v2
-        with:
-          url: http://localhost:6080
-
-      - name: Launch Chrome Login
+      - name: Open tunnel + publish remote-desktop link
         run: |
-          echo "=========================================================="
-          echo "1. Copy the https://*.trycloudflare.com URL from the step above"
-          echo "2. Open it in your browser with /vnc.html at the end"
-          echo "3. Log into Google, add your extension, then CLOSE Chrome"
-          echo "=========================================================="
-          DISPLAY=:99 gflow auth login --browser chrome
+          set -euo pipefail
+          nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6080 > /tmp/cloudflared.log 2>&1 &
+          URL=""
+          for _ in $(seq 1 60); do
+            URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n1 || true)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
+          if [ -z "$URL" ]; then echo "::error::Tunnel did not come up"; cat /tmp/cloudflared.log; exit 1; fi
+          VNC_URL="$URL/vnc.html?autoconnect=true&resize=scale&reconnect=true&reconnect_delay=2000"
+          {
+            echo "## Remote login"
+            echo ""
+            echo "1. Open: $VNC_URL"
+            echo "2. VNC password = your \`PROFILE_ENC_PASSWORD\` secret (only its first 8 characters)."
+            echo "3. Sign in to Google in the Chrome window until the Flow editor loads."
+            echo "4. gflow closes Chrome by itself when done. If it stays open, close Chrome yourself."
+            echo "5. Do NOT cancel this run - it verifies, encrypts and commits the session next."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice::Open $VNC_URL (password = first 8 chars of PROFILE_ENC_PASSWORD)"
 
-      - name: Shutdown Cloudflare Tunnel
+      - name: gflow auth login (remote sign-in, up to 45 min)
+        continue-on-error: true   # a timeout can still leave a valid session; verified next
+        run: |
+          set -euo pipefail
+          echo "Waiting for sign-in via the remote desktop..."
+          gflow auth login --browser chrome --profile "$GFLOW_CLI_PROFILE"
+
+      - name: Close tunnel + VNC (stop public exposure)
         if: always()
-        uses: AnimMouse/setup-cloudflared/shutdown@v2
-
-      - name: Clean, Compress & Encrypt Profile
-        env:
-          ENC_PASS: ${{ secrets.PROFILE_ENC_PASSWORD }}
         run: |
-          PROFILE_DIR="$HOME/.local/share/gflow-cli"
-          rm -rf "$PROFILE_DIR/profile_default/Default/Cache"* \
-                 "$PROFILE_DIR/profile_default/Default/Code Cache" \
-                 "$PROFILE_DIR/profile_default/GrShaderCache"
+          pkill -TERM -f 'cloudflared tunnel' || true
+          pkill -TERM x11vnc || true
+          pkill -TERM -f websockify || true
+          sleep 2
 
+      - name: Verify saved session
+        run: |
+          if ! gflow auth status --profile "$GFLOW_CLI_PROFILE"; then
+            echo "::error::No verified session saved. Re-run and finish sign-in within 45 minutes."
+            exit 1
+          fi
+
+      - name: Clean, encrypt, commit
+        run: |
+          set -euo pipefail
+          test -d "$GFLOW_CLI_HOME" || { echo "::error::gflow home missing - login produced nothing."; exit 1; }
+          # Strip regenerable caches + machine-specific Singleton locks. Keep Cookies,
+          # Local Storage, IndexedDB, .gflow_* markers, config.toml, gflow.db.
+          find "$GFLOW_CLI_HOME" -type d \( \
+            -name Cache -o -name "Code Cache" -o -name GPUCache \
+            -o -name GrShaderCache -o -name ShaderCache -o -name DawnCache \
+            -o -name DawnGraphiteCache -o -name DawnWebGPUCache \
+            -o -name Crashpad -o -name BrowserMetrics -o -name component_crx_cache \
+            -o -path "*/Service Worker/CacheStorage" \
+            \) -prune -exec rm -rf {} +
+          find "$GFLOW_CLI_HOME" \( -name "Singleton*" -o -name "*.pma" \
+            -o -name "telemetry.db*" -o -name "update_check.json" \) -exec rm -rf {} +
           mkdir -p auth
-          tar -czf - -C "$PROFILE_DIR" profile_default | \
-            openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:ENC_PASS -out auth/gflow-profile.tar.gz.enc
-
-      - name: Commit Encrypted Profile to Repo
-        run: |
+          tar -czf - -C "$(dirname "$GFLOW_CLI_HOME")" "$(basename "$GFLOW_CLI_HOME")" \
+            | openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -salt \
+                -pass env:ENC_PASS -out auth/gflow-profile.tar.gz.enc
+          ls -lh auth/gflow-profile.tar.gz.enc
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add auth/gflow-profile.tar.gz.enc
-          git commit -m "chore: update encrypted gflow Chrome profile"
-          git push
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f auth/gflow-profile.tar.gz.enc
+          if git diff --cached --quiet; then
+            echo "Session unchanged - nothing to commit."
+          else
+            git commit -m "chore(gflow): save encrypted login session [skip ci]"
+            pushed=0
+            for attempt in 1 2 3; do
+              if git push origin "HEAD:$GITHUB_REF_NAME"; then pushed=1; break; fi
+              git pull --rebase --autostash origin "$GITHUB_REF_NAME"
+              sleep 5
+            done
+            [ "$pushed" = 1 ] || { echo "::error::Push failed after 3 attempts (artifact backup still uploaded)."; exit 1; }
+          fi
+
+      - name: Backup encrypted session as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gflow-profile-encrypted
+          path: auth/gflow-profile.tar.gz.enc
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Summary
+        if: always()
+        run: |
+          ACC=$(cat "$GFLOW_CLI_HOME/profile_$GFLOW_CLI_PROFILE/.gflow_account" 2>/dev/null || echo "unknown")
+          echo "Saved account: **$ACC** - profile \`$GFLOW_CLI_PROFILE\` - file \`auth/gflow-profile.tar.gz.enc\`" >> "$GITHUB_STEP_SUMMARY"
