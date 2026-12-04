@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager, AsyncExitStack
 from string import Template
 from urllib.parse import quote
 
-from fastapi import FastAPI, Request, HTTPException, UploadFile, File, Form, Depends
+from fastapi import FastAPI, Request, HTTPException, UploadFile, File, Depends
 from fastapi.responses import PlainTextResponse, FileResponse, RedirectResponse, JSONResponse, HTMLResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from mcp import ClientSession, StdioServerParameters
@@ -47,13 +47,24 @@ async def lifespan(app):
     try: yield
     finally: await stack.aclose()
 
+# ---------------------------------------------------------------------------
+# 🔧 رفع خطای تلمتری: همه‌ی گزینه‌های OpenTelemetry را صریحاً غیرفعال می‌کنیم.
+#    این کار از فراخوانی _logs.get_logger با امضای ناسازگار جلوگیری می‌کند.
+# ---------------------------------------------------------------------------
 app = FastAPI(
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
-    telemetry={"auto_configure": False},
+    telemetry={
+        "tracing": False,
+        "metrics": False,
+        "logs": False,
+        "operation_spans": False,
+        "auto_configure": False,
+    },
 )
+
 security = HTTPBasic()
 
 def _text(res):
