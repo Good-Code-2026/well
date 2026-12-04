@@ -1,0 +1,85 @@
+name: Download YouTube Video to Repo
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 'YouTube Video URL'
+        required: true
+        type: string
+      resolution:
+        description: 'Max Resolution'
+        required: true
+        default: '1080'
+        type: choice
+        options:
+          - '2160'
+          - '1440'
+          - '1080'
+          - '720'
+          - '480'
+          - '360'
+          - 'audio-only'
+      filename:
+        description: 'Custom filename without extension (leave blank for video title)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  download-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Delete all existing files in repo (keep .github & .git)
+        run: |
+          find . -maxdepth 1 ! -name '.' ! -name '.git' ! -name '.github' -exec rm -rf {} +
+
+      - name: Setup yt-dlp (includes FFmpeg, aria2 & EJS Node)
+        uses: AnimMouse/setup-yt-dlp@v3
+
+      # Optional: Uncomment below if YouTube blocks datacenter IPs with a bot check
+      # - name: Setup yt-dlp YouTube cookies
+      #   uses: AnimMouse/setup-yt-dlp/cookies@v3
+      #   with:
+      #     cookies: ${{ secrets.YOUTUBE_COOKIES }}
+
+      - name: Download video
+        env:
+          VIDEO_URL: ${{ inputs.url }}
+          RES: ${{ inputs.resolution }}
+          CUSTOM_NAME: ${{ inputs.filename }}
+        run: |
+          if [ -n "$CUSTOM_NAME" ]; then
+            OUTPUT_TEMPLATE="${CUSTOM_NAME}.%(ext)s"
+          else
+            OUTPUT_TEMPLATE="%(title)s.%(ext)s"
+          fi
+
+          if [ "$RES" = "audio-only" ]; then
+            yt-dlp \
+              -x --audio-format mp3 \
+              --restrict-filenames \
+              -o "$OUTPUT_TEMPLATE" \
+              "$VIDEO_URL"
+          else
+            yt-dlp \
+              -f "bestvideo[height<=${RES}]+bestaudio/best[height<=${RES}]/best" \
+              --merge-output-format mp4 \
+              --restrict-filenames \
+              -o "$OUTPUT_TEMPLATE" \
+              "$VIDEO_URL"
+          fi
+
+      - name: Commit and push video to repository
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Download video"
+          git push --force
