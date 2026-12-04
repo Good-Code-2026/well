@@ -1,4 +1,4 @@
-name: gflow Login & Save Session (remote)
+name: flow-mcp Login & Save Session (remote)
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: gflow-session-${{ github.ref }}
+  group: flow-mcp-session-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -16,11 +16,8 @@ jobs:
     timeout-minutes: 60
     env:
       ENC_PASS: ${{ secrets.PROFILE_ENC_PASSWORD }}
-      GFLOW_CLI_PROFILE: "main"
-      GFLOW_CLI_AUTH_LOGIN_TIMEOUT: "2700"      # 45 min for remote sign-in (default is only 600 s)
-      GFLOW_CLI_BROWSER_WINDOW_POSITION: "0,0"
-      GFLOW_CLI_LOG_LEVEL: "INFO"
-      DO_NOT_TRACK: "1"
+      FLOW_MCP_CHROME: /usr/bin/google-chrome
+      FLOW_MCP_CDP_PORT: "9333"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -32,7 +29,12 @@ jobs:
             exit 1
           fi
 
-      - name: Install Chrome, desktop, uv, gflow-cli, Playwright Chromium
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Chrome + virtual desktop packages
         run: |
           set -euo pipefail
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
@@ -41,15 +43,20 @@ jobs:
           curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
           sudo apt-get install -y /tmp/chrome.deb
           google-chrome --version
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.local/bin:$PATH"
-          uv tool install gflow-cli
-          uv tool run --from gflow-cli playwright install --with-deps chromium
-          gflow --version || true
+          test -x /usr/bin/google-chrome
+
+      - name: Clone and build flow-mcp
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/GTAI-1/flow-mcp.git "$RUNNER_TEMP/flow-mcp"
+          cd "$RUNNER_TEMP/flow-mcp"
+          git rev-parse HEAD
+          npm ci --no-audit --no-fund
+          npm run build
+          test -f dist/login.js
           {
-            echo "GFLOW_CLI_HOME=$HOME/.local/share/gflow-cli"
-            echo "GFLOW_CLI_OUTPUT_DIR=$GITHUB_WORKSPACE/gflow-output"
+            echo "FLOW_MCP_DIR=$RUNNER_TEMP/flow-mcp"
+            echo "FLOW_MCP_HOME=$HOME/.flow-mcp"
           } >> "$GITHUB_ENV"
 
       - name: Start virtual desktop + password-protected VNC
@@ -86,22 +93,65 @@ jobs:
           if [ -z "$URL" ]; then echo "::error::Tunnel did not come up"; cat /tmp/cloudflared.log; exit 1; fi
           VNC_URL="$URL/vnc.html?autoconnect=true&resize=scale&reconnect=true&reconnect_delay=2000"
           {
-            echo "## Remote login"
+            echo "## flow-mcp remote login"
             echo ""
             echo "1. Open: $VNC_URL"
             echo "2. VNC password = your \`PROFILE_ENC_PASSWORD\` secret (only its first 8 characters)."
-            echo "3. Sign in to Google in the Chrome window until the Flow editor loads."
-            echo "4. gflow closes Chrome by itself when done. If it stays open, close Chrome yourself."
-            echo "5. Do NOT cancel this run - it verifies, encrypts and commits the session next."
+            echo "3. Chrome is already open on flow.google.com. Sign in to Google by hand."
+            echo "4. After sign-in, open (or create) a Flow project if you like - sign-in is detected automatically."
+            echo "5. Do NOT cancel this run - it closes Chrome cleanly, encrypts and commits the session next."
           } >> "$GITHUB_STEP_SUMMARY"
           echo "::notice::Open $VNC_URL (password = first 8 chars of PROFILE_ENC_PASSWORD)"
 
-      - name: gflow auth login (remote sign-in, up to 45 min)
-        continue-on-error: true   # a timeout can still leave a valid session; verified next
+      - name: Launch the flow-mcp Chrome window (npm run login)
         run: |
           set -euo pipefail
-          echo "Waiting for sign-in via the remote desktop..."
-          gflow auth login --browser chrome --profile "$GFLOW_CLI_PROFILE"
+          cd "$FLOW_MCP_DIR"
+          npm run login
+
+      - name: Wait for Google sign-in (polls CDP cookies, up to 40 min)
+        run: |
+          set -euo pipefail
+          cat > "$FLOW_MCP_DIR/wait-login.mjs" <<'EOF'
+          import { chromium } from "playwright-core";
+          const CDP = `http://127.0.0.1:${process.env.FLOW_MCP_CDP_PORT || 9333}`;
+          const DEADLINE = Date.now() + 40 * 60 * 1000;
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const FLOW_HOSTS = /^https:\/\/(flow\.google\.com|labs\.google\/fx)/;
+          const SSO = new Set(["SID", "__Secure-1PSID", "__Secure-3PSID"]);
+          let browser = null;
+          while (Date.now() < DEADLINE) {
+            try {
+              if (!browser || !browser.isConnected()) browser = await chromium.connectOverCDP(CDP);
+              const ctx = browser.contexts()[0];
+              if (ctx) {
+                const cookies = await ctx.cookies();
+                const sso = cookies.some((c) => c.domain.endsWith("google.com") && SSO.has(c.name) && c.value);
+                if (sso) {
+                  const page = ctx.pages().find((p) => FLOW_HOSTS.test(p.url())) || ctx.pages()[0] || (await ctx.newPage());
+                  if (!FLOW_HOSTS.test(page.url())) {
+                    await page.goto("https://flow.google.com/?hl=en", { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
+                  }
+                  await sleep(10000);
+                  const after = await ctx.cookies();
+                  const flowCookie = after.some((c) => c.domain.endsWith("flow.google.com") || c.domain.endsWith("labs.google"));
+                  const onFlow = FLOW_HOSTS.test(page.url());
+                  if (flowCookie || onFlow) {
+                    console.log("Google sign-in detected. Flow page:", page.url());
+                    console.log("Flow session cookie:", flowCookie ? "present" : "not seen, but page is on Flow");
+                    process.exit(0);
+                  }
+                }
+              }
+            } catch {
+              browser = null;
+            }
+            await sleep(5000);
+          }
+          console.error("Timed out after 40 minutes waiting for Google sign-in.");
+          process.exit(1);
+          EOF
+          node "$FLOW_MCP_DIR/wait-login.mjs"
 
       - name: Close tunnel + VNC (stop public exposure)
         if: always()
@@ -111,40 +161,53 @@ jobs:
           pkill -TERM -f websockify || true
           sleep 2
 
-      - name: Verify saved session
+      - name: Close Chrome cleanly + sanity-check the profile
         run: |
-          if ! gflow auth status --profile "$GFLOW_CLI_PROFILE"; then
-            echo "::error::No verified session saved. Re-run and finish sign-in within 45 minutes."
+          set -euo pipefail
+          pkill -TERM -f "user-data-dir=$FLOW_MCP_HOME/chrome-profile" || true
+          for _ in $(seq 1 60); do
+            curl -fsS --max-time 2 "http://127.0.0.1:$FLOW_MCP_CDP_PORT/json/version" >/dev/null 2>&1 || break
+            sleep 0.5
+          done
+          if curl -fsS --max-time 2 "http://127.0.0.1:$FLOW_MCP_CDP_PORT/json/version" >/dev/null 2>&1; then
+            pkill -KILL -f "user-data-dir=$FLOW_MCP_HOME/chrome-profile" || true
+            sleep 2
+          fi
+          if [ ! -f "$FLOW_MCP_HOME/chrome-profile/Default/Network/Cookies" ] && [ ! -f "$FLOW_MCP_HOME/chrome-profile/Default/Cookies" ]; then
+            echo "::error::No cookie store found in the Chrome profile - sign-in did not persist."
             exit 1
           fi
+          echo "Profile OK: $FLOW_MCP_HOME/chrome-profile"
 
       - name: Clean, encrypt, commit
         run: |
           set -euo pipefail
-          test -d "$GFLOW_CLI_HOME" || { echo "::error::gflow home missing - login produced nothing."; exit 1; }
-          # Strip regenerable caches + machine-specific Singleton locks. Keep Cookies,
-          # Local Storage, IndexedDB, .gflow_* markers, config.toml, gflow.db.
-          find "$GFLOW_CLI_HOME" -type d \( \
+          test -d "$FLOW_MCP_HOME"
+          # Regenerable junk only. Keep Cookies, Local Storage, IndexedDB, Preferences
+          # and small state files (e.g. gemini-key, saved characters).
+          find "$FLOW_MCP_HOME" -type d \( \
             -name Cache -o -name "Code Cache" -o -name GPUCache \
             -o -name GrShaderCache -o -name ShaderCache -o -name DawnCache \
             -o -name DawnGraphiteCache -o -name DawnWebGPUCache \
             -o -name Crashpad -o -name BrowserMetrics -o -name component_crx_cache \
             -o -path "*/Service Worker/CacheStorage" \
             \) -prune -exec rm -rf {} +
-          find "$GFLOW_CLI_HOME" \( -name "Singleton*" -o -name "*.pma" \
-            -o -name "telemetry.db*" -o -name "update_check.json" \) -exec rm -rf {} +
+          find "$FLOW_MCP_HOME" \( -name "Singleton*" -o -name "*.pma" \) -exec rm -rf {} +
+          rm -f "$FLOW_MCP_HOME/token"            # per-run API token, regenerated on start
+          rm -rf "$FLOW_MCP_HOME/captions"        # transcript cache, regenerable
+          find "$FLOW_MCP_HOME" -type f -size +50M -delete   # any downloaded speech models
           mkdir -p auth
-          tar -czf - -C "$(dirname "$GFLOW_CLI_HOME")" "$(basename "$GFLOW_CLI_HOME")" \
+          tar -czf - -C "$(dirname "$FLOW_MCP_HOME")" "$(basename "$FLOW_MCP_HOME")" \
             | openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -salt \
-                -pass env:ENC_PASS -out auth/gflow-profile.tar.gz.enc
-          ls -lh auth/gflow-profile.tar.gz.enc
+                -pass env:ENC_PASS -out auth/flow-mcp-profile.tar.gz.enc
+          ls -lh auth/flow-mcp-profile.tar.gz.enc
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f auth/gflow-profile.tar.gz.enc
+          git add -f auth/flow-mcp-profile.tar.gz.enc
           if git diff --cached --quiet; then
             echo "Session unchanged - nothing to commit."
           else
-            git commit -m "chore(gflow): save encrypted login session [skip ci]"
+            git commit -m "chore(flow-mcp): save encrypted login session [skip ci]"
             pushed=0
             for attempt in 1 2 3; do
               if git push origin "HEAD:$GITHUB_REF_NAME"; then pushed=1; break; fi
@@ -158,13 +221,15 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gflow-profile-encrypted
-          path: auth/gflow-profile.tar.gz.enc
+          name: flow-mcp-profile-encrypted
+          path: auth/flow-mcp-profile.tar.gz.enc
           if-no-files-found: ignore
           retention-days: 7
 
       - name: Summary
         if: always()
         run: |
-          ACC=$(cat "$GFLOW_CLI_HOME/profile_$GFLOW_CLI_PROFILE/.gflow_account" 2>/dev/null || echo "unknown")
-          echo "Saved account: **$ACC** - profile \`$GFLOW_CLI_PROFILE\` - file \`auth/gflow-profile.tar.gz.enc\`" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "flow-mcp commit: $(git -C "$FLOW_MCP_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+            echo "Session file: auth/flow-mcp-profile.tar.gz.enc (profile: ~/.flow-mcp/chrome-profile)"
+          } >> "$GITHUB_STEP_SUMMARY"
