@@ -1,206 +1,70 @@
-name: Download YouTube Video (WARP Proxy)
-
-on:
-  workflow_dispatch:
-    inputs:
-      url:
-        description: 'YouTube Video URL'
-        required: true
-        type: string
-      resolution:
-        description: 'Max Resolution'
-        required: true
-        default: '1080'
-        type: choice
-        options:
-          - '2160'
-          - '1440'
-          - '1080'
-          - '720'
-          - '480'
-          - '360'
-          - 'audio-only'
-      filename:
-        description: 'Custom filename without extension (leave blank for default)'
-        required: false
-        default: ''
-        type: string
+name: 1. gflow Interactive Login & Save Encrypted Profile
+on: [workflow_dispatch]
 
 permissions:
   contents: write
 
-concurrency:
-  group: youtube-download
-  cancel-in-progress: false
-
 jobs:
-  download-and-push:
+  setup-and-encrypt:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Delete all existing files in repo (keep .github & .git)
+      - name: Install Chrome, noVNC, Cloudflared & uv
         run: |
-          find . -maxdepth 1 ! -name '.' ! -name '.git' ! -name '.github' -exec rm -rf {} +
+          sudo apt-get update
+          sudo apt-get install -y xvfb x11vnc fluxbox novnc websockify openssl
+          wget -q https://google.com
+          sudo dpkg -i google-chrome-stable_current_amd64.deb || sudo apt-get install -f -y
+          wget -q https://github.com
+          sudo dpkg -i cloudflared-linux-amd64.deb
+          curl -LsSf https://astral.sh | sh
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
 
-      - name: Start Cloudflare WARP proxy container
+      - name: Install gflow-cli
+        run: uv tool install gflow-cli
+
+      - name: Start Browser VNC & Login
         run: |
-          set -euo pipefail
+          export DISPLAY=:99
+          Xvfb :99 -screen 0 1920x1080x24 &
+          sleep 2
+          fluxbox &
+          x11vnc -display :99 -forever -nopw -rfbport 5900 -shared &
+          websockify --web=/usr/share/novnc/ 6080 localhost:5900 &
 
-          # Start the WARP container with the required permissions.
-          # Flags are per the official caomingjun/warp setup guide.
-          docker run -d \
-            --name warp \
-            --restart unless-stopped \
-            --device-cgroup-rule 'c 10:200 rwm' \
-            --cap-add MKNOD \
-            --cap-add AUDIT_WRITE \
-            --cap-add NET_ADMIN \
-            --sysctl net.ipv6.conf.all.disable_ipv6=0 \
-            --sysctl net.ipv4.conf.all.src_valid_mark=1 \
-            -p 127.0.0.1:1080:1080 \
-            -v warp-data:/var/lib/cloudflare-warp \
-            caomingjun/warp
+          cloudflared tunnel --url http://localhost:6080 > /tmp/cf.log 2>&1 &
+          sleep 5
+          echo "=========================================================="
+          echo "OPEN THIS LINK IN YOUR BROWSER:"
+          grep -o 'https://[a-zA-Z0-9.-]*\.trycloudflare\.com' /tmp/cf.log | head -n 1 | awk '{print $1 "/vnc.html"}'
+          echo "=========================================================="
+          echo "1. Log into Google inside Chrome."
+          echo "2. Open chrome://extensions and install/load your extension."
+          echo "3. Close Chrome completely when finished."
 
-          echo "Waiting for WARP proxy to become ready..."
-          # The proxy is ready when a request through it reports "warp=on".
-          for i in $(seq 1 60); do # Increased timeout for slower CI environments
-            if curl --proxy http://127.0.0.1:1080 -s https://www.cloudflare.com/cdn-cgi/trace | grep -q 'warp=on'; then
-              echo "WARP proxy is ready."
-              exit 0
-            fi
-            sleep 2
-          done
+          # Launch gflow Chrome login (waits until you close Chrome)
+          gflow auth login --browser chrome
 
-          echo "::error::WARP proxy did not become ready in time."
-          docker logs warp || true
-          exit 1
-
-      - name: Install ffmpeg and yt-dlp
-        run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg
-          python3 -m pip install -U yt-dlp
-          yt-dlp --version
-
-      - name: Rotate WARP IP if YouTube is blocked
-        run: |
-          set -euo pipefail
-          echo "Testing YouTube access through WARP..."
-          STATUS=$(curl -x http://127.0.0.1:1080 -s -o /dev/null -w "%{http_code}" "https://www.youtube.com/watch?v=dQw4w9WgXcQ" || echo "000")
-          echo "YouTube returned HTTP status: $STATUS"
-
-          if [ "$STATUS" != "200" ]; then
-            echo "YouTube appears to be blocking this WARP IP (status $STATUS). Rotating registration..."
-            docker exec warp warp-cli registration delete 2>/dev/null || true
-            docker exec warp warp-cli registration new
-            docker exec warp warp-cli connect
-            sleep 5
-            # Verify the rotation succeeded
-            NEW_STATUS=$(curl -x http://127.0.0.1:1080 -s -o /dev/null -w "%{http_code}" "https://www.youtube.com/watch?v=dQw4w9WgXcQ" || echo "000")
-            echo "YouTube returned HTTP status after rotation: $NEW_STATUS"
-            if [ "$NEW_STATUS" != "200" ]; then
-              echo "::warning::WARP IP rotation did not resolve the block. The download may still fail."
-            fi
-          else
-            echo "YouTube is accessible through the WARP proxy."
-          fi
-
-      - name: Download video via yt-dlp through WARP proxy
+      - name: Clean, Compress & Encrypt Profile
         env:
-          VIDEO_URL: ${{ inputs.url }}
-          RES: ${{ inputs.resolution }}
-          CUSTOM_NAME: ${{ inputs.filename }}
+          ENC_PASS: ${{ secrets.PROFILE_ENC_PASSWORD }}
         run: |
-          set -euo pipefail
+          PROFILE_DIR="$HOME/.local/share/gflow-cli"
+          rm -rf "$PROFILE_DIR/profile_default/Default/Cache"* \
+                 "$PROFILE_DIR/profile_default/Default/Code Cache" \
+                 "$PROFILE_DIR/profile_default/GrShaderCache"
 
-          # Sanitize a custom filename if one was provided.
-          sanitize() { printf '%s' "$1" | tr -d '\n' | sed 's#[/\\:*?"<>|]#_#g'; }
+          mkdir -p auth
+          tar -czf - -C "$PROFILE_DIR" profile_default | \
+            openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:ENC_PASS -out auth/gflow-profile.tar.gz.enc
 
-          # Build the output template.
-          if [ -n "${CUSTOM_NAME:-}" ]; then
-            SAFE_NAME="$(sanitize "$CUSTOM_NAME")"
-            OUTPUT_TEMPLATE="${SAFE_NAME}.%(ext)s"
-          else
-            OUTPUT_TEMPLATE="%(title)s.%(ext)s"
-          fi
-
-          # Build the format selection string.
-          if [ "$RES" = "audio-only" ]; then
-            FORMAT_SELECTOR="bestaudio"
-          else
-            if [ "$RES" -gt 1080 ]; then
-              FORMAT_SELECTOR="bestvideo[height<=${RES}][vcodec^=vp9]+bestaudio/bestvideo[height<=${RES}]+bestaudio/best[height<=${RES}]"
-            else
-              FORMAT_SELECTOR="bestvideo[height<=${RES}][vcodec^=avc1]+bestaudio/bestvideo[height<=${RES}]+bestaudio/best[height<=${RES}]"
-            fi
-          fi
-
-          echo "Downloading via WARP proxy..."
-          yt-dlp \
-            --proxy "http://127.0.0.1:1080" \
-            --format "$FORMAT_SELECTOR" \
-            --merge-output-format mp4 \
-            --retries 10 \
-            --fragment-retries 10 \
-            --no-playlist \
-            --sleep-requests 1 \
-            --output "$OUTPUT_TEMPLATE" \
-            "$VIDEO_URL"
-
-          # Identify the downloaded file.
-          DOWNLOADED_FILE=$(ls -1t *.mp4 *.mkv *.webm 2>/dev/null | head -n 1)
-          if [ -z "$DOWNLOADED_FILE" ]; then
-            DOWNLOADED_FILE=$(ls -1t *.m4a *.opus *.webm 2>/dev/null | head -n 1)
-          fi
-
-          if [ -z "$DOWNLOADED_FILE" ] || [ ! -s "$DOWNLOADED_FILE" ]; then
-            echo "::error::No non-empty output file was created."
-            docker logs warp || true
-            exit 1
-          fi
-
-          ls -lh "$DOWNLOADED_FILE"
-          echo "OUT_FILE=$DOWNLOADED_FILE" >> "$GITHUB_ENV"
-
-      - name: Upload as artifact (backup, no size limit issues)
-        uses: actions/upload-artifact@v4
-        with:
-          name: video
-          path: ${{ env.OUT_FILE }}
-          retention-days: 7
-          if-no-files-found: error
-
-      - name: Commit and push video to repository
+      - name: Commit Encrypted Profile to Repo
         run: |
-          set -euo pipefail
-
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          SIZE=$(stat -c%s "$OUT_FILE")
-          if [ "$SIZE" -gt 95000000 ]; then
-            echo "File is $((SIZE/1024/1024)) MB -> tracking with Git LFS"
-            git lfs install --local
-            git lfs track --filename "$OUT_FILE"
-          fi
-
-          git add -A
-          if git diff --cached --quiet; then
-            echo "Nothing to commit."
-            exit 0
-          fi
-          git commit -m "Download video: $OUT_FILE"
+          git config user.email "github-actions[bot]@://github.com"
+          git add auth/gflow-profile.tar.gz.enc
+          git commit -m "chore: update encrypted gflow Chrome profile"
           git push
-
-      - name: Show WARP logs on failure
-        if: failure()
-        run: |
-          docker logs warp || true
-
-      - name: Cleanup
-        if: always()
-        run: |
-          docker rm -f warp 2>/dev/null || true
-          docker volume rm warp-data 2>/dev/null || true
