@@ -1,4 +1,4 @@
-name: Download YouTube Video (Cobalt)
+name: Download YouTube Video (WARP Proxy)
 
 on:
   workflow_dispatch:
@@ -45,107 +45,55 @@ jobs:
         run: |
           find . -maxdepth 1 ! -name '.' ! -name '.git' ! -name '.github' -exec rm -rf {} +
 
-      - name: Prepare cookies for Cobalt
-        env:
-          RAW_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
+      - name: Start Cloudflare WARP proxy container
         run: |
           set -euo pipefail
 
-          if [ -z "${RAW_COOKIES:-}" ]; then
-            echo "::error::Secret YOUTUBE_COOKIES is empty or not set."
-            exit 1
-          fi
-
-          mkdir -p /tmp/cobalt
-          printf '%s\n' "$RAW_COOKIES" | tr -d '\r' > /tmp/cobalt/cookies.txt
-
-          # Netscape format (tab separated): domain, flag, path, secure, expiry, name, value
-          # - Chrome exports HttpOnly cookies as "#HttpOnly_.domain" -> must be kept (e.g. __Secure-3PSID)
-          # - Only youtube.com / google.com cookies are kept
-          # - youtube.com cookies get priority over google.com on duplicate names
-          COOKIE_HEADER=$(
-            awk -F'\t' '
-              {
-                d=$1
-                sub(/^#HttpOnly_/, "", d)
-                if (d ~ /^#/ || NF < 7) next
-                if (d !~ /(^|\.)(youtube|google)\.com$/) next
-                prio = (d ~ /youtube\.com$/) ? 1 : 2
-                print prio "\t" $6 "\t" $7
-              }' /tmp/cobalt/cookies.txt \
-            | sort -s -t$'\t' -k1,1n \
-            | awk -F'\t' '!seen[$2]++ { printf "%s%s=%s", (n++ ? "; " : ""), $2, $3 }'
-          )
-
-          if [ -z "$COOKIE_HEADER" ]; then
-            echo "::error::Could not extract any youtube.com/google.com cookies from YOUTUBE_COOKIES (is it Netscape cookies.txt format?)."
-            exit 1
-          fi
-
-          echo "::add-mask::$COOKIE_HEADER"
-          echo "Extracted cookie header length: ${#COOKIE_HEADER} chars"
-
-          # jq guarantees valid JSON regardless of special characters
-          jq -n --arg c "$COOKIE_HEADER" '{"youtube": [$c]}' > /tmp/cobalt/cookies.json
-          chmod 644 /tmp/cobalt/cookies.json
-          rm -f /tmp/cobalt/cookies.txt
-
-      - name: Start YouTube session generator + Cobalt
-        run: |
-          set -euo pipefail
-
-          docker network create cobalt-net
-
-          # Official PO token / visitor data generator (listens on 8080)
-          # FIX: Added --cap-add=SYS_ADMIN, --security-opt seccomp=unconfined, and --shm-size=1g
-          # so Chromium can start its sandbox inside the root-owned container.
+          # Start the WARP container with the permissions required for its network interface.
+          # These flags are taken from the official caomingjun/warp setup guide.
           docker run -d \
-            --name yt-session-generator \
-            --network cobalt-net \
-            --cap-add=SYS_ADMIN \
-            --security-opt seccomp=unconfined \
-            --shm-size=1g \
-            -p 127.0.0.1:8080:8080 \
-            ghcr.io/imputnet/yt-session-generator:webserver
+            --name warp \
+            --restart unless-stopped \
+            --device-cgroup-rule 'c 10:200 rwm' \
+            --cap-add MKNOD \
+            --cap-add AUDIT_WRITE \
+            --cap-add NET_ADMIN \
+            --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+            --sysctl net.ipv4.conf.all.src_valid_mark=1 \
+            -p 127.0.0.1:1080:1080 \
+            -v warp-data:/var/lib/cloudflare-warp \
+            caomingjun/warp
 
-          docker run -d \
-            --name cobalt \
-            --network cobalt-net \
-            -p 127.0.0.1:9000:9000 \
-            -e API_URL="http://localhost:9000/" \
-            -e COOKIE_PATH="/cookies.json" \
-            -e YOUTUBE_SESSION_SERVER="http://yt-session-generator:8080/" \
-            -v /tmp/cobalt/cookies.json:/cookies.json:ro \
-            ghcr.io/imputnet/cobalt:latest
-
-          echo "Waiting for session generator (PO token)..."
-          ok=0
-          for i in $(seq 1 60); do   # Increased timeout from 45 to 60 attempts
-            if curl -sf http://localhost:8080/token >/dev/null 2>&1; then
-              echo "Session generator is ready."
-              ok=1
-              break
-            fi
-            sleep 2
-          done
-          if [ "$ok" != "1" ]; then
-            echo "::warning::Session generator did not respond in time; continuing anyway."
-            docker logs yt-session-generator || true
-          fi
-
-          echo "Waiting for Cobalt API..."
+          echo "Waiting for WARP proxy to become ready..."
+          # The proxy is ready when a request through it reports "warp=on".
           for i in $(seq 1 30); do
-            if curl -sf http://localhost:9000/ >/dev/null 2>&1; then
-              echo "Cobalt is ready."
+            if curl --proxy http://127.0.0.1:1080 -s https://www.cloudflare.com/cdn-cgi/trace | grep -q 'warp=on'; then
+              echo "WARP proxy is ready."
               exit 0
             fi
             sleep 2
           done
-          echo "::error::Cobalt did not start."
-          docker logs cobalt || true
+
+          echo "::error::WARP proxy did not become ready in time."
+          docker logs warp || true
           exit 1
 
-      - name: Request stream from Cobalt & download
+      - name: Set up Python and JavaScript runtime for yt-dlp
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Deno (JavaScript runtime for yt-dlp)
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Install/Upgrade yt-dlp
+        run: |
+          python3 -m pip install -U yt-dlp
+          yt-dlp --version
+
+      - name: Download video via yt-dlp through WARP proxy
         env:
           VIDEO_URL: ${{ inputs.url }}
           RES: ${{ inputs.resolution }}
@@ -153,63 +101,58 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ "$RES" = "audio-only" ]; then
-            MODE="audio"
-            QUALITY="1080"
-            CODEC="h264"
-          else
-            MODE="auto"
-            QUALITY="$RES"
-            # h264 is capped at 1080p on YouTube; 1440p/2160p need vp9 (or av1)
-            if [ "$RES" -gt 1080 ]; then CODEC="vp9"; else CODEC="h264"; fi
-          fi
-
-          PAYLOAD=$(jq -n \
-            --arg url "$VIDEO_URL" \
-            --arg q "$QUALITY" \
-            --arg mode "$MODE" \
-            --arg codec "$CODEC" \
-            '{url:$url, videoQuality:$q, downloadMode:$mode, filenameStyle:"basic", youtubeVideoCodec:$codec}')
-
-          RESPONSE=$(curl -sS -X POST "http://localhost:9000/" \
-            -H "Accept: application/json" \
-            -H "Content-Type: application/json" \
-            -d "$PAYLOAD")
-          echo "Cobalt response: $RESPONSE"
-
-          STATUS=$(echo "$RESPONSE" | jq -r '.status // "unknown"')
-          DOWNLOAD_URL=$(echo "$RESPONSE" | jq -r '.url // empty')
-          DEFAULT_FILENAME=$(echo "$RESPONSE" | jq -r '.filename // "video.mp4"')
-
-          # Cobalt can return either a "tunnel" or a "redirect" status for a valid download URL.
-          # See docs/api.md: both statuses include a usable "url" field.
-          if { [ "$STATUS" != "tunnel" ] && [ "$STATUS" != "redirect" ]; } || [ -z "$DOWNLOAD_URL" ]; then
-            echo "::error::Cobalt failed (status: $STATUS) -> $(echo "$RESPONSE" | jq -r '.error.code // .')"
-            docker logs cobalt || true
-            docker logs yt-session-generator || true
-            exit 1
-          fi
-
-          # Sanitize file names (no path separators / illegal characters)
+          # Sanitize a custom filename if one was provided.
           sanitize() { printf '%s' "$1" | tr -d '\n' | sed 's#[/\\:*?"<>|]#_#g'; }
 
-          EXT="${DEFAULT_FILENAME##*.}"
-          if [ -n "$CUSTOM_NAME" ]; then
-            OUT_FILE="$(sanitize "$CUSTOM_NAME").${EXT}"
+          # Build the output template. If a custom name is given, use it; otherwise
+          # rely on yt-dlp's default title-based naming.
+          if [ -n "${CUSTOM_NAME:-}" ]; then
+            SAFE_NAME="$(sanitize "$CUSTOM_NAME")"
+            OUTPUT_TEMPLATE="${SAFE_NAME}.%(ext)s"
           else
-            OUT_FILE="$(sanitize "$DEFAULT_FILENAME")"
+            OUTPUT_TEMPLATE="%(title)s.%(ext)s"
           fi
 
-          curl -L --fail --retry 3 --retry-delay 3 --retry-all-errors "$DOWNLOAD_URL" -o "$OUT_FILE"
+          # Build the format selection string based on the requested resolution.
+          # 'audio-only' uses the best audio stream; otherwise, we request the best
+          # video up to the chosen height plus the best audio.
+          if [ "$RES" = "audio-only" ]; then
+            FORMAT_SELECTOR="bestaudio"
+          else
+            # For 2160p/1440p, prefer vp9/av1 codecs to ensure those resolutions are available.
+            if [ "$RES" -gt 1080 ]; then
+              FORMAT_SELECTOR="bestvideo[height<=${RES}][vcodec^=vp9]+bestaudio/bestvideo[height<=${RES}]+bestaudio/best[height<=${RES}]"
+            else
+              FORMAT_SELECTOR="bestvideo[height<=${RES}][vcodec^=avc1]+bestaudio/bestvideo[height<=${RES}]+bestaudio/best[height<=${RES}]"
+            fi
+          fi
 
-          if [ ! -s "$OUT_FILE" ]; then
-            echo "::error::Downloaded file is empty."
-            docker logs cobalt || true
+          echo "Downloading via WARP proxy..."
+          yt-dlp \
+            --proxy "http://127.0.0.1:1080" \
+            --format "$FORMAT_SELECTOR" \
+            --merge-output-format mp4 \
+            --retries 10 \
+            --fragment-retries 10 \
+            --no-playlist \
+            --output "$OUTPUT_TEMPLATE" \
+            "$VIDEO_URL"
+
+          # Identify the downloaded file to use in subsequent steps.
+          DOWNLOADED_FILE=$(ls -1t *.mp4 *.mkv *.webm 2>/dev/null | head -n 1)
+          if [ -z "$DOWNLOADED_FILE" ]; then
+            # Fallback for audio-only downloads
+            DOWNLOADED_FILE=$(ls -1t *.m4a *.opus *.webm 2>/dev/null | head -n 1)
+          fi
+
+          if [ -z "$DOWNLOADED_FILE" ] || [ ! -s "$DOWNLOADED_FILE" ]; then
+            echo "::error::No non-empty output file was created."
+            docker logs warp || true
             exit 1
           fi
 
-          ls -lh "$OUT_FILE"
-          echo "OUT_FILE=$OUT_FILE" >> "$GITHUB_ENV"
+          ls -lh "$DOWNLOADED_FILE"
+          echo "OUT_FILE=$DOWNLOADED_FILE" >> "$GITHUB_ENV"
 
       - name: Upload as artifact (backup, no size limit issues)
         uses: actions/upload-artifact@v4
@@ -242,14 +185,13 @@ jobs:
           git commit -m "Download video: $OUT_FILE"
           git push
 
-      - name: Show logs on failure
+      - name: Show WARP logs on failure
         if: failure()
         run: |
-          docker logs cobalt || true
-          docker logs yt-session-generator || true
+          docker logs warp || true
 
       - name: Cleanup
         if: always()
         run: |
-          docker rm -f cobalt yt-session-generator 2>/dev/null || true
-          rm -rf /tmp/cobalt
+          docker rm -f warp 2>/dev/null || true
+          docker volume rm warp-data 2>/dev/null || true
