@@ -18,6 +18,7 @@ jobs:
       ENC_PASS: ${{ secrets.PROFILE_ENC_PASSWORD }}
       FLOW_MCP_CHROME: /usr/bin/google-chrome
       FLOW_MCP_CDP_PORT: "9333"
+      ONNXRUNTIME_NODE_INSTALL_CUDA: "skip"   # CPU-only runner: don't fetch CUDA binaries
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -51,7 +52,7 @@ jobs:
           git clone --depth 1 https://github.com/GTAI-1/flow-mcp.git "$RUNNER_TEMP/flow-mcp"
           cd "$RUNNER_TEMP/flow-mcp"
           git rev-parse HEAD
-          npm ci --no-audit --no-fund
+          npm ci --no-audit --no-fund --onnxruntime-node-install-cuda=skip
           npm run build
           test -f dist/login.js
           {
